@@ -4,7 +4,9 @@
 
 A modern, ultra-lightweight "Winamp" audio processing kernel written in Anthropic's [Rattle](https://github.com/anthropics/rattle) programming language.
 
-![Rattle-Winamp Demo](assets/winamp-demo.gif)
+> **Live Demo:** [**https://leondu.com/rattle-winamp/**](https://leondu.com/rattle-winamp/) — runs the real **345 KiB** compiled `rattle-winamp-o3` Linux binary live on the server: every preset switch, EQ slider drag, and WAV upload executes Rattle in real time (protected with a 5 MB upload cap, 120 s max duration, and per-IP rate limiting).
+
+[![Rattle-Winamp Demo](assets/winamp-demo.gif)](https://leondu.com/rattle-winamp/)
 
 - **v0.1 (current):** x86-64 Linux fixed-point DSP core + CLI (`260.9 KiB` initial v0.1 CLI / `345.1 KiB` with `render` + frame-by-frame Goertzel JSON, `0.216 ms` cold start, `1.19 MB` idle RSS, `331.0x` realtime 10-band EQ + limiter on 44.1 kHz stereo WAV) + interactive **Classic Winamp 2.x Web Player Demo** backed 100% by the real compiled Rattle binary.
 - **Direction:** Keep the audio DSP and parsing core small, statically compiled, and contract-annotated in Rattle; later wrap it in a thin native macOS Swift/AppKit + CoreAudio desktop shell.
@@ -13,7 +15,7 @@ A modern, ultra-lightweight "Winamp" audio processing kernel written in Anthropi
 
 ## Interactive Classic Winamp 2.x Web Demo
 
-Run the zero-dependency local web player (Python 3 stdlib only, offline, zero CDN) with one command:
+Try it online at [**https://leondu.com/rattle-winamp/**](https://leondu.com/rattle-winamp/) (backed live by the real 345 KiB `rattle-winamp-o3` binary on the server, with a 5 MB WAV upload cap, 120 s max duration, per-IP rate limiting, bounded concurrency, and a 5 s subprocess timeout), or run the zero-dependency local web player (Python 3 stdlib only, offline, zero CDN) with one command:
 
 ```bash
 ./demo/run.sh

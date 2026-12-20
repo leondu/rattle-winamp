@@ -2,7 +2,9 @@
 
 [English README](README.md) | [中文文档](README.zh-CN.md)
 
-![Rattle-Winamp Demo](assets/winamp-demo.gif)
+> **在线体验（Live Demo）：** [**https://leondu.com/rattle-winamp/**](https://leondu.com/rattle-winamp/) —— 服务端实时运行真实 **345 KiB** `rattle-winamp-o3` Linux 二进制：每次预设切换、EQ 滑块拖动和 WAV 上传均由 Rattle 实时处理（含 5 MB 上传上限、120 秒时长上限与单 IP 限流）。
+
+[![Rattle-Winamp Demo](assets/winamp-demo.gif)](https://leondu.com/rattle-winamp/)
 
 - **日期：** 2026-12-20（UTC+8，Asia/Shanghai）
 - **仓库目录：** `/workspace/rattle-winamp`
@@ -203,6 +205,9 @@ Spectrum for: bench/fixtures/test_10s.wav (44100 Hz, 2 ch)
 3. **像素级复古 Winamp 2.x 界面（`demo/index.html`）与冒烟测试（`demo/test_demo.py`）：**
    - 单文件离线自包含：纵向停靠经典主窗口（7 段绿色 LCD 计时器、10 段绿黄红 LED 频谱与下落白色峰值帽、滚动绿字标题、44 kHz / 1411 kbps / STEREO 指示灯、播放控制与音量/声道平衡）、均衡器窗口（ON/AUTO、Preamp + 10 段滑块、实时频响曲线图与 5 套预设）、播放列表（支持拖放与选取任意本地 16-bit `.wav`）以及底部 Rattle 引擎遥测条。
    - 支持 `?demo=1`（约 14 秒自动演示：播放 + 依次切换预设 + 平滑拖动 EQ 滑块 + 实时刷新遥测）和 `?record=1` 紧凑录屏模式；`./demo/run.sh` 一键启动，`python3 demo/test_demo.py` 验证全链路端到端正常。
+4. **公网子路径部署与服务加固（[`https://leondu.com/rattle-winamp/`](https://leondu.com/rattle-winamp/)）：**
+   - `demo/index.html` 全面改为相对 API 路径（`./api/...`）并内嵌 SVG `data:` favicon，确保在 nginx 子路径反代（`/rattle-winamp/`）与本地根路径（`/`）下行为完全一致。
+   - `demo/server.py` 面向公网补齐安全与资源护栏：上传体积上限 5 MB（含 JSON/base64 解码前上限校验，超限返回 `413`）、仅接受未压缩 16-bit PCM WAV 且时长 ≤ 120 秒、基于单 IP 的滑动窗口限流（`POST /api/render` 与 `/api/upload` 每分钟最多 30 次，返回 `429` 与 `Retry-After`）、信号量限制最大并发 4 个 Rattle 子进程（超时返回 `503`）、严格 5 秒子进程超时并清理进程组（返回 `504`）、`finally:` 保障临时文件零泄漏与有界缓存，同时错误响应不暴露服务端本地路径。
 
 ---
 

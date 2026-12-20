@@ -4,7 +4,9 @@
 
 基于 Anthropic [Rattle](https://github.com/anthropics/rattle) 语言编写的轻量级 Winamp 风格音频处理内核。
 
-![Rattle-Winamp Demo](assets/winamp-demo.gif)
+> **在线体验（Live Demo）：** [**https://leondu.com/rattle-winamp/**](https://leondu.com/rattle-winamp/) —— 服务端实时运行真实编译的 **345 KiB** `rattle-winamp-o3` Linux 二进制：每次切换预设、拖动 EQ 滑块或上传本地 WAV，都会在服务器上实时调用 Rattle 执行处理（公网部署启用了 5 MB 上传上限、120 秒时长上限与单 IP 限流保护）。
+
+[![Rattle-Winamp Demo](assets/winamp-demo.gif)](https://leondu.com/rattle-winamp/)
 
 - **v0.1（当前版本）：** x86-64 Linux 平台定点 DSP 核心与命令行工具（初版 CLI stripped 静态二进制 `260.9 KiB`，扩展 `render` 与逐帧 Goertzel JSON 后为 `345.1 KiB`，冷启动 `0.216 ms`，空载峰值 RSS `1.19 MB`，44.1 kHz 立体声 WAV 10 段 EQ + 限幅器处理速度达到 `331.0x` 实时），并内置由真实 Rattle 二进制驱动的**经典 Winamp 2.x 网页播放器演示**。
 - **后续方向：** 保持音频解析与 DSP 核心精简、静态编译并附带形式化契约；在此基础上逐步推进完整 Bazel `verdict` 形式化证明检查，并面向 macOS 封装薄壳原生 Swift/AppKit + CoreAudio 桌面播放器。
@@ -13,7 +15,7 @@
 
 ## 经典 Winamp 2.x 网页播放器演示
 
-零第三方依赖（仅需 Python 3 标准库、完全离线、无 CDN），一条命令即可启动本地演示服务：
+可直接在线体验 [**https://leondu.com/rattle-winamp/**](https://leondu.com/rattle-winamp/)（服务端实时运行真实 345 KiB `rattle-winamp-o3` 二进制，公网环境已配置 5 MB 上传上限、120 秒时长限制、单 IP 限流、并发上限与 5 秒子进程超时保护）；也可零第三方依赖（仅需 Python 3 标准库、完全离线、无 CDN）一键启动本地演示服务：
 
 ```bash
 ./demo/run.sh
