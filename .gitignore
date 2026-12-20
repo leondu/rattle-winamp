@@ -1,0 +1,20 @@
+# Build artifacts
+/build/
+/target/
+*.o
+*.rtb
+*.rtc
+*.rtg
+*.rti
+*.rto
+*.rts
+/bench/measure
+/bench/fixtures/*.wav
+/bench/out/*.wav
+
+# Local upstream Rattle reference docs (copied locally for development)
+/docs/rattle-ref/
+
+# OS / Editor
+.DS_Store
+*.swp
