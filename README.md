@@ -150,7 +150,7 @@ Rattle is designed for formally verified systems programming, so this repository
 
 ## Quickstart & Reproduce Benchmarks
 
-Requires the Rattle compiler (`RATTLE_BIN` / `RATTLE_LIB`, defaulting to `/home/box/.local/rattle/bin/rattle` and `/home/box/.local/rattle/lib`), `gcc`, `python3`, and optionally `ffmpeg` (for the benchmark baseline).
+Requires the Rattle compiler (`RATTLE_BIN` / `RATTLE_LIB`, defaulting to `~/.local/rattle/bin/rattle` and `~/.local/rattle/lib`), `gcc`, `python3`, and optionally `ffmpeg` (for the benchmark baseline).
 
 ```bash
 # 1. Build bench/measure and rattle-winamp (dev, -O3, stripped -O3)

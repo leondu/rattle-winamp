@@ -11,8 +11,8 @@ import subprocess
 import sys
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RATTLE_BIN = os.environ.get("RATTLE_BIN", "/home/box/.local/rattle/bin/rattle")
-RATTLE_LIB = os.environ.get("RATTLE_LIB", "/home/box/.local/rattle/lib")
+RATTLE_BIN = os.environ.get("RATTLE_BIN", os.path.expanduser("~/.local/rattle/bin/rattle"))
+RATTLE_LIB = os.environ.get("RATTLE_LIB", os.path.expanduser("~/.local/rattle/lib"))
 
 MEASURE_BIN = os.path.join(ROOT_DIR, "bench", "measure")
 FIXTURE_WAV = os.path.join(ROOT_DIR, "bench", "fixtures", "test_10s.wav")

@@ -148,7 +148,7 @@ Rattle 的核心特性是形式化验证，因此这里明确区分「已经写�
 
 ## 快速开始与复现基准测试
 
-依赖：Rattle 编译器（默认路径 `/home/box/.local/rattle/bin/rattle` 与 `/home/box/.local/rattle/lib`，可通过环境变量覆盖）、`gcc`、`python3`，以及可选的 `ffmpeg`（用于基线对照）。
+依赖：Rattle 编译器（默认路径 `~/.local/rattle/bin/rattle` 与 `~/.local/rattle/lib`，可通过环境变量覆盖）、`gcc`、`python3`，以及可选的 `ffmpeg`（用于基线对照）。
 
 ```bash
 # 1. 编译 bench/measure 与 rattle-winamp（dev、-O3、stripped -O3）

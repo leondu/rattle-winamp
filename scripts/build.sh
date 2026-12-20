@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-RATTLE_BIN="${RATTLE_BIN:-/home/box/.local/rattle/bin/rattle}"
-RATTLE_LIB="${RATTLE_LIB:-/home/box/.local/rattle/lib}"
+RATTLE_BIN="${RATTLE_BIN:-$HOME/.local/rattle/bin/rattle}"
+RATTLE_LIB="${RATTLE_LIB:-$HOME/.local/rattle/lib}"
 BUILD_DIR="$ROOT_DIR/build"
 
 mkdir -p "$BUILD_DIR"

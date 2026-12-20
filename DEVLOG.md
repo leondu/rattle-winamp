@@ -29,7 +29,7 @@ Rattle 上游仓库（`anthropics/rattle`）如果从零执行完整的 Bazel �
 
 - **安装包：** `rattle-3237c14-x86_64-linux.tar.gz`（`55.6 MB`）
 - **SHA-256 校验值：** `4d1c2af7b9edb14b70ed5a2db8db6e2b75b8c9723425e0686201b0b14277f7ad`
-- **安装路径：** `/home/box/.local/rattle/`（包含 `bin/rattle` 和 `lib/{core,os,access,heap,global,alloc,std}.{rti,rto}`）
+- **安装路径：** `~/.local/rattle/`（包含 `bin/rattle` 和 `lib/{core,os,access,heap,global,alloc,std}.{rti,rto}`）
 
 先跑一个最小 Hello World 冒烟测试，确认编译器能正常工作：
 
