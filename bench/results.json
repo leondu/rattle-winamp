@@ -1,0 +1,358 @@
+{
+  "timestamp_utc": "2026-12-20T04:23:36.423069+00:00",
+  "environment": {
+    "os": "Linux-6.12.94+-x86_64-with-glibc2.41",
+    "arch": "x86_64",
+    "cpu": "Intel(R) Xeon(R) Processor",
+    "cpu_count": 8,
+    "python_version": "3.13.5",
+    "ffmpeg_version": "ffmpeg version 7.1.5-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+    "gcc_version": "gcc (Debian 14.2.0-19) 14.2.0",
+    "fixture_wav": "bench/fixtures/test_10s.wav",
+    "fixture_bytes": 1764044,
+    "audio_duration_secs": 10.0
+  },
+  "compile": {
+    "dev": {
+      "exit": 0,
+      "wall_ms": 37.611,
+      "user_ms": 40.479,
+      "sys_ms": 35.981,
+      "max_rss_kb": 60556,
+      "max_rss_mb": 59.14
+    },
+    "o3": {
+      "exit": 0,
+      "wall_ms": 155.325,
+      "user_ms": 567.01,
+      "sys_ms": 69.43,
+      "max_rss_kb": 136356,
+      "max_rss_mb": 133.16
+    }
+  },
+  "binary_sizes": {
+    "dev_bytes": 286824,
+    "o3_bytes": 287272,
+    "o3_stripped_bytes": 267192
+  },
+  "cold_start": {
+    "o3": {
+      "label": "rattle-winamp-o3 version",
+      "runs": 5,
+      "median_wall_ms": 0.302,
+      "median_user_ms": 0.185,
+      "median_sys_ms": 0.0,
+      "median_max_rss_kb": 1220,
+      "median_max_rss_mb": 1.19,
+      "raw_runs": [
+        {
+          "exit": 0,
+          "wall_ms": 0.356,
+          "user_ms": 0.318,
+          "sys_ms": 0.0,
+          "max_rss_kb": 1220,
+          "max_rss_mb": 1.19
+        },
+        {
+          "exit": 0,
+          "wall_ms": 0.226,
+          "user_ms": 0.0,
+          "sys_ms": 0.197,
+          "max_rss_kb": 1220,
+          "max_rss_mb": 1.19
+        },
+        {
+          "exit": 0,
+          "wall_ms": 0.302,
+          "user_ms": 0.274,
+          "sys_ms": 0.0,
+          "max_rss_kb": 1220,
+          "max_rss_mb": 1.19
+        },
+        {
+          "exit": 0,
+          "wall_ms": 0.218,
+          "user_ms": 0.185,
+          "sys_ms": 0.0,
+          "max_rss_kb": 1252,
+          "max_rss_mb": 1.22
+        },
+        {
+          "exit": 0,
+          "wall_ms": 0.413,
+          "user_ms": 0.165,
+          "sys_ms": 0.0,
+          "max_rss_kb": 1216,
+          "max_rss_mb": 1.19
+        }
+      ]
+    },
+    "o3_stripped": {
+      "label": "rattle-winamp-o3-stripped version",
+      "runs": 5,
+      "median_wall_ms": 0.216,
+      "median_user_ms": 0.153,
+      "median_sys_ms": 0.0,
+      "median_max_rss_kb": 1220,
+      "median_max_rss_mb": 1.19,
+      "raw_runs": [
+        {
+          "exit": 0,
+          "wall_ms": 0.176,
+          "user_ms": 0.153,
+          "sys_ms": 0.0,
+          "max_rss_kb": 1220,
+          "max_rss_mb": 1.19
+        },
+        {
+          "exit": 0,
+          "wall_ms": 0.416,
+          "user_ms": 0.337,
+          "sys_ms": 0.0,
+          "max_rss_kb": 1276,
+          "max_rss_mb": 1.25
+        },
+        {
+          "exit": 0,
+          "wall_ms": 0.159,
+          "user_ms": 0.128,
+          "sys_ms": 0.0,
+          "max_rss_kb": 1224,
+          "max_rss_mb": 1.2
+        },
+        {
+          "exit": 0,
+          "wall_ms": 0.364,
+          "user_ms": 0.331,
+          "sys_ms": 0.0,
+          "max_rss_kb": 1184,
+          "max_rss_mb": 1.16
+        },
+        {
+          "exit": 0,
+          "wall_ms": 0.216,
+          "user_ms": 0.145,
+          "sys_ms": 0.0,
+          "max_rss_kb": 1208,
+          "max_rss_mb": 1.18
+        }
+      ]
+    }
+  },
+  "pipeline_10s_wav": {
+    "rattle_o3": {
+      "label": "rattle-winamp-o3 process (rock, +1.5dB)",
+      "runs": 5,
+      "median_wall_ms": 30.212,
+      "median_user_ms": 26.703,
+      "median_sys_ms": 0.0,
+      "median_max_rss_kb": 5420,
+      "median_max_rss_mb": 5.29,
+      "raw_runs": [
+        {
+          "exit": 0,
+          "wall_ms": 27.132,
+          "user_ms": 26.931,
+          "sys_ms": 0.0,
+          "max_rss_kb": 5420,
+          "max_rss_mb": 5.29
+        },
+        {
+          "exit": 0,
+          "wall_ms": 30.546,
+          "user_ms": 26.703,
+          "sys_ms": 0.0,
+          "max_rss_kb": 5420,
+          "max_rss_mb": 5.29
+        },
+        {
+          "exit": 0,
+          "wall_ms": 40.896,
+          "user_ms": 35.23,
+          "sys_ms": 0.0,
+          "max_rss_kb": 5420,
+          "max_rss_mb": 5.29
+        },
+        {
+          "exit": 0,
+          "wall_ms": 28.006,
+          "user_ms": 26.192,
+          "sys_ms": 0.0,
+          "max_rss_kb": 5420,
+          "max_rss_mb": 5.29
+        },
+        {
+          "exit": 0,
+          "wall_ms": 30.212,
+          "user_ms": 19.117,
+          "sys_ms": 7.65,
+          "max_rss_kb": 5420,
+          "max_rss_mb": 5.29
+        }
+      ],
+      "realtime_multiplier": 331.0
+    },
+    "rattle_dev": {
+      "label": "rattle-winamp-dev process (rock, +1.5dB)",
+      "runs": 5,
+      "median_wall_ms": 36.744,
+      "median_user_ms": 28.441,
+      "median_sys_ms": 4.222,
+      "median_max_rss_kb": 5412,
+      "median_max_rss_mb": 5.29,
+      "raw_runs": [
+        {
+          "exit": 0,
+          "wall_ms": 32.693,
+          "user_ms": 28.441,
+          "sys_ms": 4.063,
+          "max_rss_kb": 5412,
+          "max_rss_mb": 5.29
+        },
+        {
+          "exit": 0,
+          "wall_ms": 42.248,
+          "user_ms": 27.234,
+          "sys_ms": 7.781,
+          "max_rss_kb": 5412,
+          "max_rss_mb": 5.29
+        },
+        {
+          "exit": 0,
+          "wall_ms": 36.744,
+          "user_ms": 25.967,
+          "sys_ms": 7.419,
+          "max_rss_kb": 5412,
+          "max_rss_mb": 5.29
+        },
+        {
+          "exit": 0,
+          "wall_ms": 43.034,
+          "user_ms": 35.926,
+          "sys_ms": 3.991,
+          "max_rss_kb": 5412,
+          "max_rss_mb": 5.29
+        },
+        {
+          "exit": 0,
+          "wall_ms": 35.377,
+          "user_ms": 29.557,
+          "sys_ms": 4.222,
+          "max_rss_kb": 5412,
+          "max_rss_mb": 5.29
+        }
+      ],
+      "realtime_multiplier": 272.2
+    },
+    "ffmpeg": {
+      "label": "ffmpeg 10-band equalizer + alimiter",
+      "runs": 3,
+      "median_wall_ms": 109.455,
+      "median_user_ms": 87.171,
+      "median_sys_ms": 33.675,
+      "median_max_rss_kb": 57944,
+      "median_max_rss_mb": 56.59,
+      "raw_runs": [
+        {
+          "exit": 0,
+          "wall_ms": 117.032,
+          "user_ms": 87.171,
+          "sys_ms": 36.321,
+          "max_rss_kb": 57940,
+          "max_rss_mb": 56.58
+        },
+        {
+          "exit": 0,
+          "wall_ms": 109.455,
+          "user_ms": 89.02,
+          "sys_ms": 27.093,
+          "max_rss_kb": 57944,
+          "max_rss_mb": 56.59
+        },
+        {
+          "exit": 0,
+          "wall_ms": 103.863,
+          "user_ms": 79.978,
+          "sys_ms": 33.675,
+          "max_rss_kb": 58144,
+          "max_rss_mb": 56.78
+        }
+      ],
+      "realtime_multiplier": 91.4
+    },
+    "python_stdlib": {
+      "label": "python3 stdlib (wave+struct) 10-band EQ + limiter",
+      "runs": 3,
+      "median_wall_ms": 1003.287,
+      "median_user_ms": 868.417,
+      "median_sys_ms": 128.215,
+      "median_max_rss_kb": 117808,
+      "median_max_rss_mb": 115.05,
+      "raw_runs": [
+        {
+          "exit": 0,
+          "wall_ms": 929.809,
+          "user_ms": 829.38,
+          "sys_ms": 100.168,
+          "max_rss_kb": 117808,
+          "max_rss_mb": 115.05
+        },
+        {
+          "exit": 0,
+          "wall_ms": 1239.74,
+          "user_ms": 1109.953,
+          "sys_ms": 128.215,
+          "max_rss_kb": 117864,
+          "max_rss_mb": 115.1
+        },
+        {
+          "exit": 0,
+          "wall_ms": 1003.287,
+          "user_ms": 868.417,
+          "sys_ms": 129.257,
+          "max_rss_kb": 116660,
+          "max_rss_mb": 113.93
+        }
+      ],
+      "realtime_multiplier": 10.0
+    }
+  },
+  "in_memory_dsp_100s": {
+    "rattle_o3": {
+      "label": "rattle-winamp-o3 bench 10x (100s audio)",
+      "runs": 3,
+      "median_wall_ms": 210.337,
+      "median_user_ms": 210.022,
+      "median_sys_ms": 3.963,
+      "median_max_rss_kb": 3628,
+      "median_max_rss_mb": 3.54,
+      "raw_runs": [
+        {
+          "exit": 0,
+          "wall_ms": 210.337,
+          "user_ms": 210.149,
+          "sys_ms": 0.0,
+          "max_rss_kb": 3628,
+          "max_rss_mb": 3.54
+        },
+        {
+          "exit": 0,
+          "wall_ms": 214.234,
+          "user_ms": 210.022,
+          "sys_ms": 3.963,
+          "max_rss_kb": 3628,
+          "max_rss_mb": 3.54
+        },
+        {
+          "exit": 0,
+          "wall_ms": 207.545,
+          "user_ms": 203.471,
+          "sys_ms": 3.989,
+          "max_rss_kb": 3628,
+          "max_rss_mb": 3.54
+        }
+      ],
+      "realtime_multiplier": 475.4
+    }
+  }
+}
