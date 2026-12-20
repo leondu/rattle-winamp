@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Winamp 2.x — Rattle Audio Engine</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%224%22%20fill%3D%22%23191b27%22%20stroke%3D%22%235e6586%22%20stroke-width%3D%222%22%2F%3E%3Cpolygon%20points%3D%2218%2C4%208%2C18%2015%2C18%2013%2C28%2024%2C14%2017%2C14%22%20fill%3D%22%23e6d242%22%20stroke%3D%22%2300f048%22%20stroke-width%3D%221%22%20stroke-linejoin%3D%22round%22%2F%3E%3C%2Fsvg%3E">
 <style>
   :root {
     --chassis: #242636;
@@ -1135,7 +1136,7 @@
   const BAND_LABELS = ["60", "170", "310", "600", "1K", "3K", "6K", "12K", "14K", "16K"];
   const BAND_FREQS  = [60, 170, 310, 600, 1000, 3000, 6000, 12000, 14000, 16000];
 
-  // Fallback preset curves (overwritten by /api/tracks server payload matching src/eq.rt)
+  // Fallback preset curves (overwritten by ./api/tracks server payload matching src/eq.rt)
   let PRESETS = {
     flat:    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
     rock:    [4.8, 2.8, -3.4, -4.8, -2.2, 2.4, 5.4, 6.8, 6.8, 6.8],
@@ -1234,6 +1235,11 @@
   const eqCurveCtx = eqCurveCanvas.getContext("2d");
 
   // ==================== HELPERS ====================
+  function resolveRelUrl(url) {
+    const clean = String(url || "").replace(/^\/+/, "").replace(/^\.\//, "");
+    return "./" + clean;
+  }
+
   function fmtMMSS(secs) {
     const s = Math.max(0, Math.floor(secs || 0));
     const m = Math.floor(s / 60);
@@ -1753,12 +1759,12 @@
     };
 
     try {
-      const resp = await fetch("/api/render", {
+      const resp = await fetch("./api/render", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = await resp.json();
+      const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
       if (mySeq !== state.renderSeq) return; // superseded by newer slider move
 
       if (!resp.ok || !data.ok) {
@@ -1766,7 +1772,7 @@
       }
 
       // Fetch processed WAV bytes produced by the REAL Rattle binary
-      const wavResp = await fetch(data.audio_url);
+      const wavResp = await fetch(resolveRelUrl(data.audio_url));
       if (!wavResp.ok) throw new Error(`Audio fetch failed (${wavResp.status})`);
       const arrayBuf = await wavResp.arrayBuffer();
       if (mySeq !== state.renderSeq) return;
@@ -1852,7 +1858,7 @@
     elRenderStatus.textContent = "LOAD...";
     try {
       const buf = await file.arrayBuffer();
-      const resp = await fetch("/api/upload", {
+      const resp = await fetch("./api/upload", {
         method: "POST",
         headers: {
           "Content-Type": "audio/wav",
@@ -1860,7 +1866,7 @@
         },
         body: buf,
       });
-      const data = await resp.json();
+      const data = await resp.json().catch(() => ({ ok: false, error: `Upload failed (${resp.status})` }));
       if (!resp.ok || !data.ok) {
         throw new Error(data.error || `Upload failed (${resp.status})`);
       }
@@ -2094,8 +2100,8 @@
     requestAnimationFrame(tick);
 
     try {
-      const resp = await fetch("/api/tracks");
-      const data = await resp.json();
+      const resp = await fetch("./api/tracks");
+      const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
       if (!resp.ok || !data.ok) throw new Error(data.error || "Failed to load tracks");
 
       state.tracks = data.tracks || [];
