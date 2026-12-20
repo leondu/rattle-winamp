@@ -1,0 +1,7 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "rattle_winamp",
+    o3 = True,
+    deps = ["@rattle//library/std"],
+)

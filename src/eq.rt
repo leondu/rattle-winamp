@@ -1,0 +1,352 @@
+// Classic Winamp 10-Band Fixed-Point Q24 Biquad Equalizer + Soft Limiter.
+//
+// Bands (Hz): 60, 170, 310, 600, 1000, 3000, 6000, 12000, 14000, 16000
+// Band 0 uses an RBJ low-shelf filter, bands 1..8 use RBJ peaking EQ filters,
+// and band 9 uses an RBJ high-shelf filter. All sample-rate filtering runs in
+// pure fixed-point Q24 arithmetic on a Q8 24-bit internal signal path.
+
+use crate::dsp::{
+    Q24_ONE, SIGNAL_Q8_MAX, SIGNAL_Q8_MIN, apply_gain_q15, clamp_i32, clamp_signal_q8, db_to_q15,
+    soft_limit_i16,
+};
+
+pub const PI: f64 = 3.14159265358979323846;
+pub const NUM_BANDS: usize = 10;
+
+pub const WINAMP_BANDS_HZ: [f64; 10] = [
+    60.0, 170.0, 310.0, 600.0, 1000.0, 3000.0, 6000.0, 12000.0, 14000.0, 16000.0,
+];
+
+pub const WINAMP_BAND_LABELS: [&'static str; 10] = [
+    "60", "170", "310", "600", "1k", "3k", "6k", "12k", "14k", "16k",
+];
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum EqPreset {
+    Flat,
+    Rock,
+    Bass,
+    Pop,
+    Vocal,
+    Club,
+    Jazz,
+}
+
+impl EqPreset {
+    #[total]
+    pub fn from_name(name: &str) -> Option<EqPreset> {
+        if name == "flat" || name == "FLAT" || name == "Flat" {
+            Some(EqPreset::Flat)
+        } else if name == "rock" || name == "ROCK" || name == "Rock" {
+            Some(EqPreset::Rock)
+        } else if name == "bass" || name == "BASS" || name == "Bass" {
+            Some(EqPreset::Bass)
+        } else if name == "pop" || name == "POP" || name == "Pop" {
+            Some(EqPreset::Pop)
+        } else if name == "vocal" || name == "VOCAL" || name == "Vocal" {
+            Some(EqPreset::Vocal)
+        } else if name == "club" || name == "CLUB" || name == "Club" {
+            Some(EqPreset::Club)
+        } else if name == "jazz" || name == "JAZZ" || name == "Jazz" {
+            Some(EqPreset::Jazz)
+        } else {
+            None
+        }
+    }
+
+    #[total]
+    pub fn name(&self) -> &'static str {
+        match *self {
+            EqPreset::Flat => "flat",
+            EqPreset::Rock => "rock",
+            EqPreset::Bass => "bass",
+            EqPreset::Pop => "pop",
+            EqPreset::Vocal => "vocal",
+            EqPreset::Club => "club",
+            EqPreset::Jazz => "jazz",
+        }
+    }
+
+    /// Classic Winamp 10-band EQ curves in decibels (within [-12.0, +12.0] dB).
+    #[total]
+    pub fn band_gains_db(&self) -> [f64; 10] {
+        match *self {
+            EqPreset::Flat => [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            EqPreset::Rock => [4.8, 2.8, -3.4, -4.8, -2.2, 2.4, 5.4, 6.8, 6.8, 6.8],
+            EqPreset::Bass => [6.0, 5.0, 4.0, 2.0, 0.0, -1.0, -1.5, -1.5, -1.0, 0.0],
+            EqPreset::Pop => [-1.2, 2.8, 4.4, 4.8, 3.2, -0.6, -1.4, -1.4, -1.0, -1.0],
+            EqPreset::Vocal => [-2.0, -2.5, -1.5, 1.5, 4.0, 5.0, 3.5, 1.0, -1.0, -2.0],
+            EqPreset::Club => [0.0, 0.0, 4.5, 3.5, 3.5, 3.5, 2.0, 0.0, 0.0, 0.0],
+            EqPreset::Jazz => [3.0, 2.0, 1.0, 2.0, -1.5, -1.5, 0.0, 1.5, 2.5, 3.5],
+        }
+    }
+}
+
+/// Q24 fixed-point Direct Form I biquad coefficients (normalized by a0).
+/// Every coefficient is bounded within [-2^27, 2^27 - 1] ([-8.0, +8.0) in Q24).
+#[derive(Copy, Clone)]
+pub struct BiquadCoeffs {
+    pub b0: i32,
+    pub b1: i32,
+    pub b2: i32,
+    pub a1: i32,
+    pub a2: i32,
+}
+
+/// Direct Form I biquad delay-line state in Q8 internal signal format.
+#[derive(Copy, Clone)]
+pub struct BiquadState {
+    pub x1: i32,
+    pub x2: i32,
+    pub y1: i32,
+    pub y2: i32,
+}
+
+impl BiquadCoeffs {
+    #[total]
+    pub fn identity() -> BiquadCoeffs {
+        BiquadCoeffs {
+            b0: Q24_ONE as i32,
+            b1: 0,
+            b2: 0,
+            a1: 0,
+            a2: 0,
+        }
+    }
+}
+
+impl BiquadState {
+    #[total]
+    pub fn zero() -> BiquadState {
+        BiquadState {
+            x1: 0,
+            x2: 0,
+            y1: 0,
+            y2: 0,
+        }
+    }
+}
+
+/// Quantizes a normalized floating-point coefficient into Q24 i32 safely bounded
+/// within [-2^27, 2^27 - 1].
+#[total]
+fn quantize_q24(v: f64) -> i32
+    ensures bounded { specs.in_signal_bounds result }
+{
+    let scaled = if v >= 0.0 {
+        (v * (Q24_ONE as f64) + 0.5) as i64
+    } else {
+        (v * (Q24_ONE as f64) - 0.5) as i64
+    };
+    clamp_i32(scaled, SIGNAL_Q8_MIN, SIGNAL_Q8_MAX)
+}
+
+/// Designs a single RBJ biquad band (low-shelf for band 0, peaking for 1..8, high-shelf for 9).
+#[total]
+pub fn design_band_coeffs(band_idx: usize, sample_rate: u32, gain_db: f64) -> BiquadCoeffs
+    requires valid_band { band_idx < 10 }
+    requires valid_sr { sample_rate > 0 }
+{
+    let g = if gain_db < -12.0 {
+        -12.0
+    } else if gain_db > 12.0 {
+        12.0
+    } else {
+        gain_db
+    };
+
+    if g > -0.01 && g < 0.01 {
+        return BiquadCoeffs::identity();
+    }
+
+    let fs = sample_rate as f64;
+    let raw_f0 = WINAMP_BANDS_HZ[band_idx];
+    // Keep cutoff safely below Nyquist for filter stability at any sample rate.
+    let max_f0 = fs * 0.45;
+    let f0 = if raw_f0 > max_f0 { max_f0 } else { raw_f0 };
+
+    let a_lin = (10.0_f64).powf(g / 40.0);
+    let w0 = 2.0 * PI * f0 / fs;
+    let cos_w0 = w0.cos();
+    let sin_w0 = w0.sin();
+
+    let mut b0: f64 = 1.0;
+    let mut b1: f64 = 0.0;
+    let mut b2: f64 = 0.0;
+    let mut a0: f64 = 1.0;
+    let mut a1: f64 = 0.0;
+    let mut a2: f64 = 0.0;
+
+    if band_idx == 0 {
+        // Low-shelf filter (S = 1.0 -> alpha = sin(w0) / sqrt(2))
+        let alpha = sin_w0 / 1.4142135623730951;
+        let two_sqrt_a_alpha = 2.0 * a_lin.sqrt() * alpha;
+        let ap1 = a_lin + 1.0;
+        let am1 = a_lin - 1.0;
+        b0 = a_lin * (ap1 - am1 * cos_w0 + two_sqrt_a_alpha);
+        b1 = 2.0 * a_lin * (am1 - ap1 * cos_w0);
+        b2 = a_lin * (ap1 - am1 * cos_w0 - two_sqrt_a_alpha);
+        a0 = ap1 + am1 * cos_w0 + two_sqrt_a_alpha;
+        a1 = -2.0 * (am1 + ap1 * cos_w0);
+        a2 = ap1 + am1 * cos_w0 - two_sqrt_a_alpha;
+    } else if band_idx == 9 {
+        // High-shelf filter (S = 1.0 -> alpha = sin(w0) / sqrt(2))
+        let alpha = sin_w0 / 1.4142135623730951;
+        let two_sqrt_a_alpha = 2.0 * a_lin.sqrt() * alpha;
+        let ap1 = a_lin + 1.0;
+        let am1 = a_lin - 1.0;
+        b0 = a_lin * (ap1 + am1 * cos_w0 + two_sqrt_a_alpha);
+        b1 = -2.0 * a_lin * (am1 + ap1 * cos_w0);
+        b2 = a_lin * (ap1 + am1 * cos_w0 - two_sqrt_a_alpha);
+        a0 = ap1 - am1 * cos_w0 + two_sqrt_a_alpha;
+        a1 = 2.0 * (am1 - ap1 * cos_w0);
+        a2 = ap1 - am1 * cos_w0 - two_sqrt_a_alpha;
+    } else {
+        // Peaking EQ filter (Q = 1.41 ~ 1 octave graphic EQ band)
+        let q = 1.41;
+        let alpha = sin_w0 / (2.0 * q);
+        b0 = 1.0 + alpha * a_lin;
+        b1 = -2.0 * cos_w0;
+        b2 = 1.0 - alpha * a_lin;
+        a0 = 1.0 + alpha / a_lin;
+        a1 = -2.0 * cos_w0;
+        a2 = 1.0 - alpha / a_lin;
+    }
+
+    let inv_a0 = 1.0 / a0;
+    BiquadCoeffs {
+        b0: quantize_q24(b0 * inv_a0),
+        b1: quantize_q24(b1 * inv_a0),
+        b2: quantize_q24(b2 * inv_a0),
+        a1: quantize_q24(a1 * inv_a0),
+        a2: quantize_q24(a2 * inv_a0),
+    }
+}
+
+/// Overflow-safe fixed-point Q24 Direct Form I biquad step.
+///
+/// Because |coeff| <= 2^27 and |x|, |state| <= 2^27, each term is <= 2^54
+/// and the 5-term accumulator is strictly bounded by 5 * 2^54 < 2^57 << i64::MAX.
+#[total]
+pub fn biquad_step(c: &BiquadCoeffs, st: &mut BiquadState, x: i32) -> i32
+    requires signal_ok { specs.in_signal_bounds x }
+    requires coeffs_ok { specs.in_signal_bounds c.now.b0 × specs.in_signal_bounds c.now.b1 × specs.in_signal_bounds c.now.b2 × specs.in_signal_bounds c.now.a1 × specs.in_signal_bounds c.now.a2 }
+    requires state_ok { specs.in_signal_bounds st.old.x1 × specs.in_signal_bounds st.old.x2 × specs.in_signal_bounds st.old.y1 × specs.in_signal_bounds st.old.y2 }
+    ensures out_ok { specs.in_signal_bounds result }
+    ensures next_state_ok { specs.in_signal_bounds st.new.x1 × specs.in_signal_bounds st.new.x2 × specs.in_signal_bounds st.new.y1 × specs.in_signal_bounds st.new.y2 }
+{
+    let acc: i64 = (c.b0 as i64) * (x as i64)
+        + (c.b1 as i64) * (st.x1 as i64)
+        + (c.b2 as i64) * (st.x2 as i64)
+        - (c.a1 as i64) * (st.y1 as i64)
+        - (c.a2 as i64) * (st.y2 as i64);
+
+    let y = clamp_signal_q8(acc >> 24);
+    st.x2 = st.x1;
+    st.x1 = x;
+    st.y2 = st.y1;
+    st.y1 = y;
+    y
+}
+
+/// 10-Band Stereo/Mono Winamp Graphic Equalizer + Master Gain + Soft Limiter.
+#[derive(Copy, Clone)]
+pub struct WinampEq {
+    pub coeffs: [BiquadCoeffs; 10],
+    pub state_l: [BiquadState; 10],
+    pub state_r: [BiquadState; 10],
+    pub gain_q15: i32,
+}
+
+impl WinampEq {
+    #[total]
+    pub fn from_preset(sample_rate: u32, preset: EqPreset, gain_db: f64) -> WinampEq
+        requires valid_sr { sample_rate > 0 }
+    {
+        let gains = preset.band_gains_db();
+        WinampEq::from_gains(sample_rate, &gains, gain_db)
+    }
+
+    #[total]
+    pub fn from_gains(sample_rate: u32, gains_db: &[f64; 10], gain_db: f64) -> WinampEq
+        requires valid_sr { sample_rate > 0 }
+    {
+        let mut coeffs = [BiquadCoeffs::identity(); 10];
+        let mut b: usize = 0;
+        while b < NUM_BANDS {
+            coeffs[b] = design_band_coeffs(b, sample_rate, gains_db[b]);
+            b += 1;
+        }
+        WinampEq {
+            coeffs,
+            state_l: [BiquadState::zero(); 10],
+            state_r: [BiquadState::zero(); 10],
+            gain_q15: db_to_q15(gain_db),
+        }
+    }
+
+    #[total]
+    pub fn reset_state(&mut self) {
+        let mut b: usize = 0;
+        while b < NUM_BANDS {
+            self.state_l[b] = BiquadState::zero();
+            self.state_r[b] = BiquadState::zero();
+            b += 1;
+        }
+    }
+
+    /// Processes a single channel sample through all 10 EQ bands, master gain, and soft limiter.
+    #[total]
+    pub fn process_sample_ch(&mut self, sample: i16, is_right: bool) -> i16
+        ensures bounds { (pos 0 -ℤ pos 32768 ≤ℤ result) × (result ≤ℤ pos 32767) }
+    {
+        // Lift 16-bit PCM into Q8 internal signal format (x << 8).
+        let mut y: i32 = (sample as i32) << 8;
+
+        let mut b: usize = 0;
+        while b < NUM_BANDS {
+            if is_right {
+                y = biquad_step(&self.coeffs[b], &mut self.state_r[b], y);
+            } else {
+                y = biquad_step(&self.coeffs[b], &mut self.state_l[b], y);
+            }
+            b += 1;
+        }
+
+        // Apply Q15 master gain, round back to Q0, and apply soft-knee limiter.
+        y = apply_gain_q15(y, self.gain_q15);
+        let q0: i32 = (y + 128) >> 8;
+        soft_limit_i16(q0)
+    }
+
+    /// Processes interleaved mono or stereo PCM samples from `input` into `output`.
+    #[total]
+    pub fn process_buffer(&mut self, input: &[i16], channels: u16, output: &mut Vec<i16>)
+        requires valid_ch { (channels ≡ 1) ⊎ (channels ≡ 2) }
+    {
+        output.clear();
+        let n = input.len();
+        output.reserve(n);
+
+        if channels == 2 {
+            // Fast stereo path: process L/R pairs cleanly.
+            let frames = n / 2;
+            let mut f: usize = 0;
+            while f < frames {
+                let idx = f * 2;
+                let l_out = self.process_sample_ch(input[idx], false);
+                let r_out = self.process_sample_ch(input[idx + 1], true);
+                output.push(l_out);
+                output.push(r_out);
+                f += 1;
+            }
+        } else {
+            let mut i: usize = 0;
+            while i < n {
+                let out = self.process_sample_ch(input[i], false);
+                output.push(out);
+                i += 1;
+            }
+        }
+    }
+}

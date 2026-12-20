@@ -1,0 +1,63 @@
+-- Mathematical specifications for the rattle-winamp v0.1 audio kernel.
+--
+-- Used by Rattle function contracts (`requires` / `ensures`) across
+-- src/dsp.rt, src/wav.rt, src/eq.rt, and src/spectrum.rt when building
+-- with full Bazel `rattle_binary` verification.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, cond, eqb, false, length, ltb, pos, true, ℕ, ℤ,
+    ◌&&◌, ◌*◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌||◌, ◌≡◌, ◌≤◌, ◌≤ℤ◌
+
+-- 16-bit signed PCM bounds: [-32768, 32767]
+abbrev pub pcm_min : ℤ
+pcm_min = pos 0 -ℤ pos 32768
+
+abbrev pub pcm_max : ℤ
+pcm_max = pos 32767
+
+-- Internal Q8 signal headroom bounds: [-2^27, 2^27 - 1]
+-- Guarantees any Q24 biquad multiply-accumulate stays strictly within i64:
+--   5 * (2^27 * 2^27) = 5 * 2^54 < 2^57 << 2^63 - 1.
+abbrev pub signal_min : ℤ
+signal_min = pos 0 -ℤ pos 134217728
+
+abbrev pub signal_max : ℤ
+signal_max = pos 134217727
+
+abbrev pub in_pcm_bounds : ℤ → Type 0
+in_pcm_bounds x = (pcm_min ≤ℤ x) × (x ≤ℤ pcm_max)
+
+abbrev pub in_signal_bounds : ℤ → Type 0
+in_signal_bounds x = (signal_min ≤ℤ x) × (x ≤ℤ signal_max)
+
+-- Exact mathematical specification of 16-bit PCM clamping.
+-- Matches `dsp::clamp_i16` for all signed integers x : ℤ.
+abbrev pub clamp_i16 : ℤ → ℤ
+clamp_i16 x =
+  cond (ltb_z x pcm_min) pcm_min
+    (cond (ltb_z pcm_max x) pcm_max x)
+  where
+    ltb_z : ℤ → ℤ → Bool
+    ltb_z a b = cond (eqb_z a b) false (leb_z a b)
+
+-- Predicate characterizing valid 16-bit mono/stereo uncompressed PCM WAV fmt parameters.
+-- Matches `wav::validate_wav_params`.
+abbrev pub valid_wav_params : ℕ → ℕ → ℕ → ℕ → Bool
+valid_wav_params audio_format channels sample_rate bits_per_sample =
+  eqb audio_format 1
+    && (eqb channels 1 || eqb channels 2)
+    && ltb 0 sample_rate
+    && eqb bits_per_sample 16
+
+-- Little-endian 16-bit unsigned integer value from two bytes.
+abbrev pub u16_le : ℕ → ℕ → ℕ
+u16_le b0 b1 = b0 + b1 * 256
+
+-- Little-endian 32-bit unsigned integer value from four bytes.
+abbrev pub u32_le : ℕ → ℕ → ℕ → ℕ → ℕ
+u32_le b0 b1 b2 b3 = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+
+-- Valid spectrum bar height invariant: 0 <= h <= max_height.
+abbrev pub bar_in_bounds : ℕ → ℕ → Type 0
+bar_in_bounds h max_height = h ≤ max_height

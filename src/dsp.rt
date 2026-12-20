@@ -1,0 +1,150 @@
+// Core fixed-point DSP primitives and formal safety contracts for rattle-winamp.
+//
+// All functions in this module are pure (`#[total]`) and carry explicit
+// Rattle contracts (`requires` / `ensures`) expressing overflow safety and
+// PCM sample range invariants.
+
+pub const PCM_I16_MIN: i32 = -32768;
+pub const PCM_I16_MAX: i32 = 32767;
+
+// Internal 24-bit Q8 signal headroom bounds: +/- 2^27 (+/- 24 dB above 16-bit full scale).
+pub const SIGNAL_Q8_MIN: i32 = -134217728;
+pub const SIGNAL_Q8_MAX: i32 = 134217727;
+
+// Fixed-point scaling constants.
+pub const Q8_SHIFT: i32 = 8;
+pub const Q15_SHIFT: i32 = 15;
+pub const Q15_ONE: i32 = 32768;
+pub const Q24_SHIFT: i32 = 24;
+pub const Q24_ONE: i64 = 16777216;
+
+// Soft-knee limiter threshold (~ -1.16 dBFS) and headroom (32767 - 28672 = 4095).
+pub const LIMITER_KNEE: i32 = 28672;
+pub const LIMITER_HEADROOM: i64 = 4095;
+
+/// Clamps any 32-bit signed sample into the exact 16-bit PCM range [-32768, 32767].
+#[total]
+pub fn clamp_i16(x: i32) -> i16
+    ensures bounds { (pos 0 -ℤ pos 32768 ≤ℤ result) × (result ≤ℤ pos 32767) }
+    ensures exact { result ≡ specs.clamp_i16 x }
+{
+    if x < PCM_I16_MIN {
+        -32768
+    } else if x > PCM_I16_MAX {
+        32767
+    } else {
+        x as i16
+    }
+}
+
+/// Clamps a 64-bit signed intermediate value into [lo, hi].
+#[total]
+pub fn clamp_i32(x: i64, lo: i32, hi: i32) -> i32
+    requires ordered { lo ≤ℤ hi }
+    ensures bounds { (lo ≤ℤ result) × (result ≤ℤ hi) }
+{
+    let lo64 = lo as i64;
+    let hi64 = hi as i64;
+    if x < lo64 {
+        lo
+    } else if x > hi64 {
+        hi
+    } else {
+        x as i32
+    }
+}
+
+/// Clamps an internal Q8 signal value into [-2^27, 2^27 - 1] to guarantee
+/// subsequent Q24 biquad multiplications never overflow i64.
+#[total]
+pub fn clamp_signal_q8(x: i64) -> i32
+    ensures bounds { specs.in_signal_bounds result }
+{
+    clamp_i32(x, SIGNAL_Q8_MIN, SIGNAL_Q8_MAX)
+}
+
+/// Overflow-safe saturating addition on i32, computed in i64 and clamped.
+#[total]
+pub fn sat_add_i32(a: i32, b: i32) -> i32
+    ensures bounds { (pos 0 -ℤ pos 2147483648 ≤ℤ result) × (result ≤ℤ pos 2147483647) }
+{
+    let sum: i64 = (a as i64) + (b as i64);
+    clamp_i32(sum, -2147483648, 2147483647)
+}
+
+/// Overflow-safe fixed-point Q24 multiply: floor((a * b) / 2^24).
+/// Requires |a| <= 2^30 and |b| <= 2^30 so a * b fits safely inside i64 (|a*b| <= 2^60 < 2^63).
+#[total]
+pub fn mul_q24(a: i64, b: i64) -> i64
+    requires a_bound { (pos 0 -ℤ pos 1073741824 ≤ℤ a) × (a ≤ℤ pos 1073741824) }
+    requires b_bound { (pos 0 -ℤ pos 1073741824 ≤ℤ b) × (b ≤ℤ pos 1073741824) }
+    ensures result_bound { (pos 0 -ℤ pos 68719476736 ≤ℤ result) × (result ≤ℤ pos 68719476736) }
+{
+    (a * b) >> 24
+}
+
+/// Applies Q15 gain to a bounded Q8 signal sample with saturation to signal bounds.
+/// Requires |sample| <= 2^27 and 0 <= gain_q15 <= 2^20 (~ +30 dB max gain).
+#[total]
+pub fn apply_gain_q15(sample_q8: i32, gain_q15: i32) -> i32
+    requires sample_ok { specs.in_signal_bounds sample_q8 }
+    requires gain_ok { (pos 0 ≤ℤ gain_q15) × (gain_q15 ≤ℤ pos 1048576) }
+    ensures out_ok { specs.in_signal_bounds result }
+{
+    let scaled: i64 = ((sample_q8 as i64) * (gain_q15 as i64)) >> 15;
+    clamp_signal_q8(scaled)
+}
+
+/// Rational soft-knee audio limiter mapping any i32 sample into [-32768, 32767].
+///
+/// - For |x| <= 28672 (~ -1.16 dBFS): strictly linear (transparent pass-through).
+/// - For x > 28672: y = 28672 + (4095 * excess) / (excess + 4095), strictly < 32767.
+/// - For x < -28672: symmetric negative soft knee, strictly >= -32768.
+#[total]
+pub fn soft_limit_i16(x: i32) -> i16
+    ensures bounds { (pos 0 -ℤ pos 32768 ≤ℤ result) × (result ≤ℤ pos 32767) }
+{
+    if x > LIMITER_KNEE {
+        let excess: i64 = (x as i64) - (LIMITER_KNEE as i64);
+        let compressed: i64 = (LIMITER_HEADROOM * excess) / (excess + LIMITER_HEADROOM);
+        let out: i32 = LIMITER_KNEE + (compressed as i32);
+        clamp_i16(out)
+    } else if x < -LIMITER_KNEE {
+        let excess: i64 = -(x as i64) - (LIMITER_KNEE as i64);
+        let compressed: i64 = (LIMITER_HEADROOM * excess) / (excess + LIMITER_HEADROOM);
+        let out: i32 = -LIMITER_KNEE - (compressed as i32);
+        clamp_i16(out)
+    } else {
+        x as i16
+    }
+}
+
+/// Converts a decibel gain (clamped to [-24.0, +24.0] dB) to Q15 fixed-point scale.
+#[total]
+pub fn db_to_q15(db: f64) -> i32
+    ensures gain_ok { (pos 0 ≤ℤ result) × (result ≤ℤ pos 1048576) }
+{
+    let clamped = if db < -24.0 {
+        -24.0
+    } else if db > 24.0 {
+        24.0
+    } else {
+        db
+    };
+    let linear = (10.0_f64).powf(clamped / 20.0);
+    let scaled = (linear * (Q15_ONE as f64) + 0.5) as i64;
+    clamp_i32(scaled, 0, 1048576)
+}
+
+/// Absolute value of a 16-bit PCM sample returned safely as u16 without overflow on -32768.
+#[total]
+pub fn abs_i16_to_u16(s: i16) -> u16
+    ensures bound { result ≤ 32768 }
+{
+    let v: i32 = s as i32;
+    if v < 0 {
+        (-v) as u16
+    } else {
+        v as u16
+    }
+}

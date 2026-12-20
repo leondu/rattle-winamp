@@ -1,0 +1,541 @@
+#![targets("x86_64-linux")]
+
+// Rattle-Winamp v0.1 Audio Kernel
+//
+// Plain Rattle audio processing engine featuring:
+// - RIFF/WAVE 16-bit PCM parser & writer (mono/stereo, safe chunk skipping)
+// - Classic Winamp 10-band fixed-point Q24 biquad EQ + Q15 gain + soft limiter
+// - 10-band Q24 Goertzel spectrum analyzer & ASCII visualizer
+// - Formal Rattle contracts on core pure DSP and parsing routines
+
+mod dsp;
+mod eq;
+mod spectrum;
+mod wav;
+
+use std::env;
+use std::fs;
+use std::process;
+use std::time::Instant;
+
+use dsp::{Q24_ONE, clamp_i16, mul_q24, sat_add_i32, soft_limit_i16};
+use eq::{EqPreset, PI, WinampEq};
+use spectrum::{analyze_spectrum, db_tenths_to_bar_height, print_spectrum};
+use wav::{WavAudio, WavError, compute_stats, encode_wav, parse_wav, validate_wav_params};
+
+const VERSION_STR: &'static str = "rattle-winamp 0.1.0 (Rattle Audio Kernel, x86_64-linux)";
+
+#[unconfined]
+fn print_usage() {
+    println!("{}", VERSION_STR);
+    println!("Usage:");
+    println!("  rattle-winamp version");
+    println!("  rattle-winamp selftest");
+    println!("  rattle-winamp info <in.wav>");
+    println!("  rattle-winamp spectrum <in.wav>");
+    println!("  rattle-winamp process <in.wav> <out.wav> [--preset <name>] [--gain <db>]");
+    println!("  rattle-winamp bench <in.wav> <iters> [--preset <name>] [--gain <db>]");
+    println!("Presets: flat, rock, bass, pop, vocal, club, jazz");
+}
+
+#[unconfined]
+fn load_wav_or_exit(path: &str) -> (WavAudio, usize) {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(_) => {
+            eprintln!("error: failed to read file '{}'", path);
+            process::exit(1);
+        }
+    };
+    let file_size = bytes.len();
+    match parse_wav(&bytes) {
+        Ok(audio) => (audio, file_size),
+        Err(e) => {
+            eprintln!("error: failed to parse WAV '{}': {}", path, e.describe());
+            process::exit(1);
+        }
+    }
+}
+
+#[total]
+fn synth_sine_mono(sample_rate: u32, freq_hz: f64, amplitude: f64, frames: usize) -> WavAudio {
+    let mut samples: Vec<i16> = Vec::with_capacity(frames);
+    let fs = sample_rate as f64;
+    let mut i: usize = 0;
+    while i < frames {
+        let phase = 2.0 * PI * freq_hz * (i as f64) / fs;
+        let val = (phase.sin() * amplitude) as i32;
+        samples.push(clamp_i16(val));
+        i += 1;
+    }
+    WavAudio {
+        sample_rate,
+        channels: 1,
+        samples,
+    }
+}
+
+#[unconfined]
+fn cmd_selftest() -> bool {
+    let mut passed: usize = 0;
+    let mut failed: usize = 0;
+
+    // Test 1: Clamping, saturating add, Q24 multiply, soft limiter
+    let t1_ok = clamp_i16(-100000) == -32768
+        && clamp_i16(100000) == 32767
+        && clamp_i16(1234) == 1234
+        && clamp_i16(-32768) == -32768
+        && clamp_i16(32767) == 32767
+        && sat_add_i32(2000000000, 2000000000) == 2147483647
+        && sat_add_i32(-2000000000, -2000000000) == -2147483648
+        && mul_q24(Q24_ONE, Q24_ONE) == Q24_ONE
+        && mul_q24(Q24_ONE / 2, Q24_ONE / 2) == Q24_ONE / 4
+        && soft_limit_i16(0) == 0
+        && soft_limit_i16(20000) == 20000
+        && soft_limit_i16(-20000) == -20000
+        && soft_limit_i16(50000) > 28672
+        && soft_limit_i16(50000) < 32767
+        && soft_limit_i16(1000000) <= 32767
+        && soft_limit_i16(-1000000) >= -32768
+        && soft_limit_i16(50000) < soft_limit_i16(100000)
+        && db_tenths_to_bar_height(-600, 12) == 0
+        && db_tenths_to_bar_height(0, 12) == 12
+        && db_tenths_to_bar_height(-300, 12) == 6;
+
+    if t1_ok {
+        println!("[PASS] dsp_fixed_point_and_limiter");
+        passed += 1;
+    } else {
+        println!("[FAIL] dsp_fixed_point_and_limiter");
+        failed += 1;
+    }
+
+    // Test 2: WAV round-trip (stereo + mono) and non-data chunk (LIST/JUNK) handling
+    let orig = WavAudio {
+        sample_rate: 44100,
+        channels: 2,
+        samples: vec![0i16, -32768, 32767, 12345, -12345, 42, -1, 1],
+    };
+    let encoded = encode_wav(&orig);
+    let mut t2_ok = encoded.len() == 44 + orig.samples.len() * 2;
+    if t2_ok {
+        match parse_wav(&encoded) {
+            Ok(dec) => {
+                if dec.sample_rate != orig.sample_rate
+                    || dec.channels != orig.channels
+                    || dec.samples.len() != orig.samples.len()
+                {
+                    t2_ok = false;
+                } else {
+                    let mut i: usize = 0;
+                    while i < orig.samples.len() {
+                        if dec.samples[i] != orig.samples[i] {
+                            t2_ok = false;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            Err(_) => {
+                t2_ok = false;
+            }
+        }
+    }
+
+    // Inject an odd-sized JUNK chunk (5 bytes + 1 pad byte) and LIST chunk before data!
+    if t2_ok {
+        let mut with_junk: Vec<u8> = Vec::new();
+        // Copy RIFF + size + WAVE + fmt chunk (first 36 bytes)
+        let mut i: usize = 0;
+        while i < 36 {
+            with_junk.push(encoded[i]);
+            i += 1;
+        }
+        // JUNK chunk: 4-byte tag + 4-byte size (5) + 5 bytes + 1 pad byte = 14 bytes
+        with_junk.push(b'J');
+        with_junk.push(b'U');
+        with_junk.push(b'N');
+        with_junk.push(b'K');
+        with_junk.push(5);
+        with_junk.push(0);
+        with_junk.push(0);
+        with_junk.push(0);
+        with_junk.push(1);
+        with_junk.push(2);
+        with_junk.push(3);
+        with_junk.push(4);
+        with_junk.push(5);
+        with_junk.push(0); // odd chunk RIFF pad byte
+        // LIST chunk: 4-byte tag + 4-byte size (4) + 4 bytes = 12 bytes
+        with_junk.push(b'L');
+        with_junk.push(b'I');
+        with_junk.push(b'S');
+        with_junk.push(b'T');
+        with_junk.push(4);
+        with_junk.push(0);
+        with_junk.push(0);
+        with_junk.push(0);
+        with_junk.push(b'I');
+        with_junk.push(b'N');
+        with_junk.push(b'F');
+        with_junk.push(b'O');
+        // Append original data chunk (bytes 36..)
+        i = 36;
+        while i < encoded.len() {
+            with_junk.push(encoded[i]);
+            i += 1;
+        }
+        // Fix RIFF size field at offset 4
+        let riff_sz = (with_junk.len() - 8) as u32;
+        with_junk[4] = (riff_sz & 0xFF) as u8;
+        with_junk[5] = ((riff_sz >> 8) & 0xFF) as u8;
+        with_junk[6] = ((riff_sz >> 16) & 0xFF) as u8;
+        with_junk[7] = ((riff_sz >> 24) & 0xFF) as u8;
+
+        match parse_wav(&with_junk) {
+            Ok(dec) => {
+                if dec.samples.len() != orig.samples.len() || dec.samples[1] != -32768 || dec.samples[2] != 32767 {
+                    t2_ok = false;
+                }
+            }
+            Err(_) => {
+                t2_ok = false;
+            }
+        }
+    }
+
+    // Reject malformed WAVs cleanly
+    let bad_short = parse_wav(&[1u8, 2, 3, 4]);
+    let bad_magic = parse_wav(&[0u8; 44]);
+    let params_ok = validate_wav_params(1, 2, 44100, 16)
+        && !validate_wav_params(3, 2, 44100, 16)
+        && !validate_wav_params(1, 6, 44100, 16)
+        && !validate_wav_params(1, 2, 0, 16);
+    if bad_short.is_ok() || bad_magic.is_ok() || !params_ok {
+        t2_ok = false;
+    }
+
+    if t2_ok {
+        println!("[PASS] wav_roundtrip_chunks_and_validation");
+        passed += 1;
+    } else {
+        println!("[FAIL] wav_roundtrip_chunks_and_validation");
+        failed += 1;
+    }
+
+    // Test 3: 10-Band EQ presets (flat identity, bass boost, rock V-curve, vocal mid boost, limiter overdrive)
+    let tone_60 = synth_sine_mono(44100, 60.0, 10000.0, 8192);
+    let tone_600 = synth_sine_mono(44100, 600.0, 10000.0, 8192);
+    let tone_3000 = synth_sine_mono(44100, 3000.0, 10000.0, 8192);
+
+    // Flat preset should preserve samples (within +/-1 rounding or exact)
+    let mut eq_flat = WinampEq::from_preset(44100, EqPreset::Flat, 0.0);
+    let mut flat_out: Vec<i16> = Vec::new();
+    eq_flat.process_buffer(&tone_600.samples, 1, &mut flat_out);
+    let mut flat_exact = flat_out.len() == tone_600.samples.len();
+    let mut i: usize = 0;
+    while i < flat_out.len() {
+        let diff = (flat_out[i] as i32) - (tone_600.samples[i] as i32);
+        if diff < -1 || diff > 1 {
+            flat_exact = false;
+        }
+        i += 1;
+    }
+
+    // Rock preset: boosts 60 Hz (+4.8 dB) and cuts 600 Hz (-4.8 dB)
+    let mut eq_rock_lo = WinampEq::from_preset(44100, EqPreset::Rock, 0.0);
+    let mut rock_60_out: Vec<i16> = Vec::new();
+    eq_rock_lo.process_buffer(&tone_60.samples, 1, &mut rock_60_out);
+    let rock_60_stats = compute_stats(&WavAudio { sample_rate: 44100, channels: 1, samples: rock_60_out });
+
+    let mut eq_rock_mid = WinampEq::from_preset(44100, EqPreset::Rock, 0.0);
+    let mut rock_600_out: Vec<i16> = Vec::new();
+    eq_rock_mid.process_buffer(&tone_600.samples, 1, &mut rock_600_out);
+    let rock_600_stats = compute_stats(&WavAudio { sample_rate: 44100, channels: 1, samples: rock_600_out });
+
+    // Vocal preset: boosts 3000 Hz (+5.0 dB) and cuts 60 Hz (-2.0 dB)
+    let mut eq_vocal = WinampEq::from_preset(44100, EqPreset::Vocal, 0.0);
+    let mut vocal_3k_out: Vec<i16> = Vec::new();
+    eq_vocal.process_buffer(&tone_3000.samples, 1, &mut vocal_3k_out);
+    let vocal_3k_stats = compute_stats(&WavAudio { sample_rate: 44100, channels: 1, samples: vocal_3k_out });
+
+    let base_60_stats = compute_stats(&tone_60);
+    let base_600_stats = compute_stats(&tone_600);
+    let base_3k_stats = compute_stats(&tone_3000);
+
+    // Overdrive test (+18 dB gain on loud tone) -> soft limiter keeps peak < 32767 (no hard wrap)
+    let loud_tone = synth_sine_mono(44100, 1000.0, 28000.0, 2048);
+    let mut eq_hot = WinampEq::from_preset(44100, EqPreset::Bass, 18.0);
+    let mut hot_out: Vec<i16> = Vec::new();
+    eq_hot.process_buffer(&loud_tone.samples, 1, &mut hot_out);
+    let hot_stats = compute_stats(&WavAudio { sample_rate: 44100, channels: 1, samples: hot_out });
+
+    let t3_ok = flat_exact
+        && rock_60_stats.rms_db > base_60_stats.rms_db + 2.5
+        && rock_600_stats.rms_db < base_600_stats.rms_db - 2.5
+        && vocal_3k_stats.rms_db > base_3k_stats.rms_db + 2.5
+        && hot_stats.peak_abs >= 28672
+        && hot_stats.peak_abs <= 32767
+        && EqPreset::from_name("pop").is_some()
+        && EqPreset::from_name("bass").is_some();
+
+    if t3_ok {
+        println!("[PASS] eq_presets_and_soft_limiter (rock60={:.1}dB rock600={:.1}dB vocal3k={:.1}dB hot_peak={})",
+                 rock_60_stats.rms_db, rock_600_stats.rms_db, vocal_3k_stats.rms_db, hot_stats.peak_abs);
+        passed += 1;
+    } else {
+        println!("[FAIL] eq_presets_and_soft_limiter (flat={} rock60={:.1} base60={:.1} rock600={:.1} base600={:.1} vocal3k={:.1} base3k={:.1} hot_peak={})",
+                 flat_exact, rock_60_stats.rms_db, base_60_stats.rms_db, rock_600_stats.rms_db, base_600_stats.rms_db, vocal_3k_stats.rms_db, base_3k_stats.rms_db, hot_stats.peak_abs);
+        failed += 1;
+    }
+
+    // Test 4: 10-Band Goertzel Spectrum Analyzer frequency detection
+    let s_60 = analyze_spectrum(&synth_sine_mono(44100, 60.0, 20000.0, 4096));
+    let s_1k = analyze_spectrum(&synth_sine_mono(44100, 1000.0, 20000.0, 4096));
+    let s_12k = analyze_spectrum(&synth_sine_mono(44100, 12000.0, 20000.0, 4096));
+
+    let t4_ok = s_60.band_db[0] > -6.0
+        && s_60.band_db[0] > s_60.band_db[4] + 25.0
+        && s_1k.band_db[4] > -6.0
+        && s_1k.band_db[4] > s_1k.band_db[0] + 25.0
+        && s_1k.band_db[4] > s_1k.band_db[7] + 25.0
+        && s_12k.band_db[7] > -6.0
+        && s_12k.band_db[7] > s_12k.band_db[4] + 25.0;
+
+    if t4_ok {
+        println!("[PASS] spectrum_goertzel_detection (60Hz={:.1}dB 1kHz={:.1}dB 12kHz={:.1}dB)",
+                 s_60.band_db[0], s_1k.band_db[4], s_12k.band_db[7]);
+        passed += 1;
+    } else {
+        println!("[FAIL] spectrum_goertzel_detection (60Hz={:.1}dB 1kHz={:.1}dB 12kHz={:.1}dB)",
+                 s_60.band_db[0], s_1k.band_db[4], s_12k.band_db[7]);
+        failed += 1;
+    }
+
+    println!("selftest summary: {} passed, {} failed", passed, failed);
+    failed == 0
+}
+
+#[unconfined]
+fn cmd_info(path: &str) {
+    let (audio, file_size) = load_wav_or_exit(path);
+    let stats = compute_stats(&audio);
+    let ch_label = if audio.channels == 2 { "stereo" } else { "mono" };
+    println!("File:          {}", path);
+    println!("File Size:     {} bytes ({:.2} MB)", file_size, (file_size as f64) / 1048576.0);
+    println!("Format:        16-bit PCM WAV ({} ch, {})", audio.channels, ch_label);
+    println!("Sample Rate:   {} Hz", audio.sample_rate);
+    println!("Frames:        {}", stats.frames);
+    println!("Total Samples: {}", stats.total_samples);
+    println!("Duration:      {:.3} s", stats.duration_secs);
+    println!("Peak Level:    {} / 32768 ({:.2} dBFS)", stats.peak_abs, stats.peak_db);
+    println!("RMS Level:     {:.2} dBFS", stats.rms_db);
+}
+
+#[unconfined]
+fn cmd_spectrum(path: &str) {
+    let (audio, _) = load_wav_or_exit(path);
+    let spec = analyze_spectrum(&audio);
+    println!("Spectrum for: {} ({} Hz, {} ch)", path, audio.sample_rate, audio.channels);
+    print_spectrum(&spec);
+}
+
+#[unconfined]
+fn cmd_process(in_path: &str, out_path: &str, preset: EqPreset, gain_db: f64) {
+    let t0 = Instant::now();
+    let (audio, in_bytes) = load_wav_or_exit(in_path);
+    let in_stats = compute_stats(&audio);
+
+    let mut eq = WinampEq::from_preset(audio.sample_rate, preset, gain_db);
+    let mut out_samples: Vec<i16> = Vec::new();
+    eq.process_buffer(&audio.samples, audio.channels, &mut out_samples);
+
+    let out_audio = WavAudio {
+        sample_rate: audio.sample_rate,
+        channels: audio.channels,
+        samples: out_samples,
+    };
+    let out_stats = compute_stats(&out_audio);
+    let out_spec = analyze_spectrum(&out_audio);
+    let encoded = encode_wav(&out_audio);
+    let out_bytes = encoded.len();
+
+    if fs::write(out_path, &encoded).is_err() {
+        eprintln!("error: failed to write output WAV '{}'", out_path);
+        process::exit(1);
+    }
+
+    let elapsed_ms = (t0.elapsed().as_micros() as f64) / 1000.0;
+    let rt_mult = if elapsed_ms > 0.0 {
+        (in_stats.duration_secs * 1000.0) / elapsed_ms
+    } else {
+        0.0
+    };
+
+    println!("Processed:     {} -> {}", in_path, out_path);
+    println!("EQ Preset:     {} (master gain {:+.1} dB)", preset.name(), gain_db);
+    println!("Audio:         {} Hz, {} ch, {} frames ({:.3} s)",
+             out_audio.sample_rate, out_audio.channels, out_stats.frames, out_stats.duration_secs);
+    println!("Bytes:         in={} out={}", in_bytes, out_bytes);
+    println!("Levels:        in_peak={:.2}dBFS in_rms={:.2}dBFS -> out_peak={:.2}dBFS out_rms={:.2}dBFS",
+             in_stats.peak_db, in_stats.rms_db, out_stats.peak_db, out_stats.rms_db);
+    println!("Elapsed:       {:.3} ms ({:.1}x realtime)", elapsed_ms, rt_mult);
+    print_spectrum(&out_spec);
+}
+
+#[unconfined]
+fn cmd_bench(in_path: &str, iters: usize, preset: EqPreset, gain_db: f64) {
+    if iters == 0 {
+        eprintln!("error: bench iterations must be >= 1");
+        process::exit(2);
+    }
+    let (audio, _) = load_wav_or_exit(in_path);
+    let ch = audio.channels as usize;
+    let frames_per_iter = audio.samples.len() / ch;
+    let duration_per_iter = (frames_per_iter as f64) / (audio.sample_rate as f64);
+
+    let mut eq = WinampEq::from_preset(audio.sample_rate, preset, gain_db);
+    let mut out_samples: Vec<i16> = Vec::with_capacity(audio.samples.len());
+
+    let t0 = Instant::now();
+    let mut checksum: i64 = 0;
+    let mut it: usize = 0;
+    while it < iters {
+        eq.reset_state();
+        eq.process_buffer(&audio.samples, audio.channels, &mut out_samples);
+        if !out_samples.is_empty() {
+            checksum = checksum.wrapping_add(out_samples[out_samples.len() - 1] as i64);
+            checksum = checksum.wrapping_add(out_samples[out_samples.len() / 2] as i64);
+        }
+        it += 1;
+    }
+    let elapsed_ms = (t0.elapsed().as_micros() as f64) / 1000.0;
+
+    let total_frames = frames_per_iter * iters;
+    let total_samples = audio.samples.len() * iters;
+    let total_audio_secs = duration_per_iter * (iters as f64);
+    let rt_mult = if elapsed_ms > 0.0 {
+        (total_audio_secs * 1000.0) / elapsed_ms
+    } else {
+        0.0
+    };
+
+    println!("Bench Input:     {} ({} Hz, {} ch)", in_path, audio.sample_rate, audio.channels);
+    println!("EQ Preset:       {} (gain {:+.1} dB)", preset.name(), gain_db);
+    println!("Iterations:      {}", iters);
+    println!("Frames Proc:     {}", total_frames);
+    println!("Total Samples:   {}", total_samples);
+    println!("Audio Duration:  {:.3} s", total_audio_secs);
+    println!("Elapsed:         {:.3} ms ({:.1}x realtime)", elapsed_ms, rt_mult);
+    println!("Checksum:        {}", checksum);
+}
+
+#[unconfined]
+fn parse_eq_flags(args: &[String], start_idx: usize) -> (EqPreset, f64) {
+    let mut preset = EqPreset::Flat;
+    let mut gain_db: f64 = 0.0;
+    let mut i = start_idx;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        if flag == "--preset" {
+            if i + 1 >= args.len() {
+                eprintln!("error: --preset requires a value");
+                process::exit(2);
+            }
+            match EqPreset::from_name(args[i + 1].as_str()) {
+                Some(p) => preset = p,
+                None => {
+                    eprintln!("error: unknown preset '{}' (valid: flat, rock, bass, pop, vocal, club, jazz)", args[i + 1]);
+                    process::exit(2);
+                }
+            }
+            i += 2;
+        } else if flag == "--gain" {
+            if i + 1 >= args.len() {
+                eprintln!("error: --gain requires a numeric dB value");
+                process::exit(2);
+            }
+            match args[i + 1].parse::<f64>() {
+                Ok(g) => gain_db = g,
+                Err(_) => {
+                    eprintln!("error: invalid --gain value '{}'", args[i + 1]);
+                    process::exit(2);
+                }
+            }
+            i += 2;
+        } else {
+            eprintln!("error: unexpected argument '{}'", flag);
+            process::exit(2);
+        }
+    }
+    (preset, gain_db)
+}
+
+#[unconfined]
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        print_usage();
+        process::exit(0);
+    }
+
+    let cmd = args[1].as_str();
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        println!("{}", VERSION_STR);
+    } else if cmd == "selftest" {
+        if !cmd_selftest() {
+            process::exit(1);
+        }
+    } else if cmd == "info" {
+        if args.len() < 3 {
+            eprintln!("usage: rattle-winamp info <in.wav>");
+            process::exit(2);
+        }
+        cmd_info(args[2].as_str());
+    } else if cmd == "spectrum" {
+        if args.len() < 3 {
+            eprintln!("usage: rattle-winamp spectrum <in.wav>");
+            process::exit(2);
+        }
+        cmd_spectrum(args[2].as_str());
+    } else if cmd == "process" {
+        if args.len() < 4 {
+            eprintln!("usage: rattle-winamp process <in.wav> <out.wav> [--preset <name>] [--gain <db>]");
+            process::exit(2);
+        }
+        let (preset, gain_db) = parse_eq_flags(&args, 4);
+        cmd_process(args[2].as_str(), args[3].as_str(), preset, gain_db);
+    } else if cmd == "bench" {
+        if args.len() < 4 {
+            eprintln!("usage: rattle-winamp bench <in.wav> <iters> [--preset <name>] [--gain <db>]");
+            process::exit(2);
+        }
+        let iters = match args[3].parse::<usize>() {
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!("error: invalid iteration count '{}'", args[3]);
+                process::exit(2);
+            }
+        };
+        let (mut preset, gain_db) = parse_eq_flags(&args, 4);
+        // Default bench preset to rock so all 10 biquad bands execute full filtering unless overridden.
+        let mut saw_preset = false;
+        let mut j: usize = 4;
+        while j < args.len() {
+            if args[j].as_str() == "--preset" {
+                saw_preset = true;
+            }
+            j += 1;
+        }
+        if !saw_preset {
+            preset = EqPreset::Rock;
+        }
+        cmd_bench(args[2].as_str(), iters, preset, gain_db);
+    } else if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        print_usage();
+    } else {
+        eprintln!("error: unknown subcommand '{}'", cmd);
+        print_usage();
+        process::exit(2);
+    }
+}

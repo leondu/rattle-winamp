@@ -1,0 +1,349 @@
+// RIFF/WAVE 16-bit PCM parser, validator, writer, and audio statistics.
+//
+// All parsing bounds checks are explicit and overflow-safe, with formal
+// Rattle contracts on byte readers, parameter validation, and encoding.
+
+use crate::dsp::abs_i16_to_u16;
+
+#[derive(Drop, Clone)]
+pub struct WavAudio {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub samples: Vec<i16>,
+}
+
+#[derive(Copy, Clone)]
+pub struct AudioStats {
+    pub frames: usize,
+    pub total_samples: usize,
+    pub duration_secs: f64,
+    pub peak_abs: u16,
+    pub peak_db: f64,
+    pub rms_db: f64,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum WavError {
+    TooShort,
+    BadRiffHeader,
+    BadWaveTag,
+    MalformedChunk,
+    MissingFmtChunk,
+    UnsupportedFormat,
+    UnsupportedChannels,
+    ZeroSampleRate,
+    UnsupportedBitsPerSample,
+    MissingDataChunk,
+    TruncatedData,
+}
+
+impl WavError {
+    #[total]
+    pub fn describe(&self) -> &'static str {
+        match *self {
+            WavError::TooShort => "file too short to be a valid WAV (need >= 44 bytes)",
+            WavError::BadRiffHeader => "missing RIFF magic header",
+            WavError::BadWaveTag => "missing WAVE format tag",
+            WavError::MalformedChunk => "malformed or out-of-bounds RIFF chunk",
+            WavError::MissingFmtChunk => "missing required fmt chunk",
+            WavError::UnsupportedFormat => "unsupported audio format (only PCM = 1 supported)",
+            WavError::UnsupportedChannels => "unsupported channel count (only mono/stereo supported)",
+            WavError::ZeroSampleRate => "invalid zero sample rate",
+            WavError::UnsupportedBitsPerSample => "unsupported bit depth (only 16-bit PCM supported)",
+            WavError::MissingDataChunk => "missing required data chunk",
+            WavError::TruncatedData => "WAV data chunk truncated or odd byte length",
+        }
+    }
+}
+
+/// Reads an unsigned 16-bit little-endian integer from `bytes` at `offset`.
+#[total]
+pub fn read_u16_le(bytes: &[u8], offset: usize) -> u16
+    requires in_bounds { offset + 2 ≤ length bytes.now }
+{
+    let b0 = bytes[offset] as u16;
+    let b1 = bytes[offset + 1] as u16;
+    b0 | (b1 << 8)
+}
+
+/// Reads a signed 16-bit little-endian PCM sample from `bytes` at `offset`.
+#[total]
+pub fn read_i16_le(bytes: &[u8], offset: usize) -> i16
+    requires in_bounds { offset + 2 ≤ length bytes.now }
+{
+    read_u16_le(bytes, offset) as i16
+}
+
+/// Reads an unsigned 32-bit little-endian integer from `bytes` at `offset`.
+#[total]
+pub fn read_u32_le(bytes: &[u8], offset: usize) -> u32
+    requires in_bounds { offset + 4 ≤ length bytes.now }
+{
+    let b0 = bytes[offset] as u32;
+    let b1 = bytes[offset + 1] as u32;
+    let b2 = bytes[offset + 2] as u32;
+    let b3 = bytes[offset + 3] as u32;
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+/// Checks whether a 4-byte ASCII tag matches at `offset`.
+#[total]
+pub fn match_tag4(bytes: &[u8], offset: usize, t0: u8, t1: u8, t2: u8, t3: u8) -> bool
+    requires in_bounds { offset + 4 ≤ length bytes.now }
+{
+    bytes[offset] == t0
+        && bytes[offset + 1] == t1
+        && bytes[offset + 2] == t2
+        && bytes[offset + 3] == t3
+}
+
+/// Validates WAV fmt header parameters for 16-bit mono/stereo uncompressed PCM.
+#[total]
+pub fn validate_wav_params(
+    audio_format: u16,
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+) -> bool
+    ensures spec { result ≡ specs.valid_wav_params audio_format channels sample_rate bits_per_sample }
+{
+    audio_format == 1
+        && (channels == 1 || channels == 2)
+        && sample_rate > 0
+        && bits_per_sample == 16
+}
+
+/// Appends a little-endian u16 to `out`.
+#[total]
+fn push_u16_le(out: &mut Vec<u8>, v: u16)
+    ensures grew { length out.new ≡ length out.old + 2 }
+{
+    out.push((v & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+}
+
+/// Appends a little-endian u32 to `out`.
+#[total]
+fn push_u32_le(out: &mut Vec<u8>, v: u32)
+    ensures grew { length out.new ≡ length out.old + 4 }
+{
+    out.push((v & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+    out.push(((v >> 16) & 0xFF) as u8);
+    out.push(((v >> 24) & 0xFF) as u8);
+}
+
+/// Parses a RIFF/WAVE 16-bit PCM byte buffer into `WavAudio`.
+/// Safely skips non-data chunks (LIST, JUNK, FACT, INFO, bext, etc.)
+/// including RIFF 2-byte word alignment padding.
+#[total]
+pub fn parse_wav(bytes: &[u8]) -> Result<WavAudio, WavError> {
+    let total_len = bytes.len();
+    if total_len < 12 {
+        return Err(WavError::TooShort);
+    }
+    // Check "RIFF" and "WAVE"
+    if !match_tag4(bytes, 0, b'R', b'I', b'F', b'F') {
+        return Err(WavError::BadRiffHeader);
+    }
+    if !match_tag4(bytes, 8, b'W', b'A', b'V', b'E') {
+        return Err(WavError::BadWaveTag);
+    }
+
+    let mut found_fmt = false;
+    let mut found_data = false;
+    let mut audio_format: u16 = 0;
+    let mut channels: u16 = 0;
+    let mut sample_rate: u32 = 0;
+    let mut bits_per_sample: u16 = 0;
+    let mut data_offset: usize = 0;
+    let mut data_size: usize = 0;
+
+    let mut pos: usize = 12;
+    while pos + 8 <= total_len {
+        let chunk_size = read_u32_le(bytes, pos + 4) as usize;
+        let payload_start = pos + 8;
+
+        // Overflow-safe bounds check for chunk payload.
+        if chunk_size > total_len - payload_start {
+            // Allow graceful clamp only if this is the data chunk? No, reject malformed chunks.
+            return Err(WavError::MalformedChunk);
+        }
+
+        if match_tag4(bytes, pos, b'f', b'm', b't', b' ') {
+            if chunk_size < 16 {
+                return Err(WavError::MalformedChunk);
+            }
+            audio_format = read_u16_le(bytes, payload_start);
+            channels = read_u16_le(bytes, payload_start + 2);
+            sample_rate = read_u32_le(bytes, payload_start + 4);
+            bits_per_sample = read_u16_le(bytes, payload_start + 14);
+            found_fmt = true;
+        } else if match_tag4(bytes, pos, b'd', b'a', b't', b'a') {
+            data_offset = payload_start;
+            data_size = chunk_size;
+            found_data = true;
+        }
+
+        // RIFF chunks are padded to even byte boundaries.
+        let pad = chunk_size & 1;
+        let step = chunk_size + pad;
+        if step > total_len - payload_start {
+            // If trailing pad byte is omitted at EOF, finish cleanly.
+            break;
+        }
+        pos = payload_start + step;
+    }
+
+    if !found_fmt {
+        return Err(WavError::MissingFmtChunk);
+    }
+    if audio_format != 1 {
+        return Err(WavError::UnsupportedFormat);
+    }
+    if channels != 1 && channels != 2 {
+        return Err(WavError::UnsupportedChannels);
+    }
+    if sample_rate == 0 {
+        return Err(WavError::ZeroSampleRate);
+    }
+    if bits_per_sample != 16 {
+        return Err(WavError::UnsupportedBitsPerSample);
+    }
+    if !found_data {
+        return Err(WavError::MissingDataChunk);
+    }
+
+    let frame_bytes = (channels as usize) * 2;
+    if data_size % frame_bytes != 0 {
+        return Err(WavError::TruncatedData);
+    }
+    if data_size > total_len - data_offset {
+        return Err(WavError::TruncatedData);
+    }
+
+    let num_samples = data_size / 2;
+    let mut samples: Vec<i16> = Vec::with_capacity(num_samples);
+    let mut i: usize = 0;
+    while i < num_samples {
+        let off = data_offset + i * 2;
+        samples.push(read_i16_le(bytes, off));
+        i += 1;
+    }
+
+    Ok(WavAudio {
+        sample_rate,
+        channels,
+        samples,
+    })
+}
+
+/// Encodes a `WavAudio` buffer as a valid standard 44-byte header 16-bit PCM WAV file.
+#[total]
+pub fn encode_wav(audio: &WavAudio) -> Vec<u8>
+    requires valid_ch { (audio.now.channels ≡ 1) ⊎ (audio.now.channels ≡ 2) }
+    requires valid_sr { audio.now.sample_rate > 0 }
+    requires size_fits { length audio.now.samples * 2 ≤ 2147483600 }
+    ensures exact_len { length result ≡ 44 + length audio.now.samples * 2 }
+{
+    let num_samples = audio.samples.len();
+    let data_bytes: u32 = (num_samples * 2) as u32;
+    let riff_size: u32 = 36 + data_bytes;
+    let block_align: u16 = audio.channels * 2;
+    let byte_rate: u32 = audio.sample_rate * (block_align as u32);
+
+    let mut out: Vec<u8> = Vec::with_capacity(44 + num_samples * 2);
+
+    // RIFF header
+    out.push(b'R');
+    out.push(b'I');
+    out.push(b'F');
+    out.push(b'F');
+    push_u32_le(&mut out, riff_size);
+    out.push(b'W');
+    out.push(b'A');
+    out.push(b'V');
+    out.push(b'E');
+
+    // fmt chunk
+    out.push(b'f');
+    out.push(b'm');
+    out.push(b't');
+    out.push(b' ');
+    push_u32_le(&mut out, 16); // PCM fmt chunk size
+    push_u16_le(&mut out, 1);  // AudioFormat = 1 (PCM)
+    push_u16_le(&mut out, audio.channels);
+    push_u32_le(&mut out, audio.sample_rate);
+    push_u32_le(&mut out, byte_rate);
+    push_u16_le(&mut out, block_align);
+    push_u16_le(&mut out, 16); // BitsPerSample = 16
+
+    // data chunk
+    out.push(b'd');
+    out.push(b'a');
+    out.push(b't');
+    out.push(b'a');
+    push_u32_le(&mut out, data_bytes);
+
+    let mut i: usize = 0;
+    while i < num_samples {
+        let s = audio.samples[i] as u16;
+        push_u16_le(&mut out, s);
+        i += 1;
+    }
+
+    out
+}
+
+/// Computes frame count, duration, peak amplitude/dBFS, and RMS dBFS for `audio`.
+#[total]
+pub fn compute_stats(audio: &WavAudio) -> AudioStats {
+    let total_samples = audio.samples.len();
+    let ch = if audio.channels == 0 { 1 } else { audio.channels as usize };
+    let frames = total_samples / ch;
+    let duration_secs = if audio.sample_rate == 0 {
+        0.0
+    } else {
+        (frames as f64) / (audio.sample_rate as f64)
+    };
+
+    let mut peak_abs: u16 = 0;
+    let mut sum_sq: f64 = 0.0;
+    let mut i: usize = 0;
+    while i < total_samples {
+        let s = audio.samples[i];
+        let a = abs_i16_to_u16(s);
+        if a > peak_abs {
+            peak_abs = a;
+        }
+        let sf = (s as f64) / 32768.0;
+        sum_sq += sf * sf;
+        i += 1;
+    }
+
+    let peak_db = if peak_abs == 0 {
+        -96.0
+    } else {
+        20.0 * ((peak_abs as f64) / 32768.0).log10()
+    };
+
+    let rms_db = if total_samples == 0 || sum_sq <= 0.0 {
+        -96.0
+    } else {
+        let rms = (sum_sq / (total_samples as f64)).sqrt();
+        if rms <= 1e-9 {
+            -96.0
+        } else {
+            20.0 * rms.log10()
+        }
+    };
+
+    AudioStats {
+        frames,
+        total_samples,
+        duration_secs,
+        peak_abs,
+        peak_db,
+        rms_db,
+    }
+}

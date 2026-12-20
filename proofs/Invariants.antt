@@ -1,0 +1,40 @@
+-- Loop invariants and termination measures for `rattle_winamp` total functions.
+--
+-- Structured for full Bazel `rattle_binary` verification once checked_logic
+-- and stdlib .contracts/.theorem artifacts are available in the toolchain.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, length, pos, ℕ, ℤ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌≤ℤ◌, ◌≡◌
+from Rattle.rattle_winamp.specs use in_signal_bounds
+
+-- Documented loop invariants and termination measures for total DSP & WAV loops:
+--
+-- 1. `wav::parse_wav` chunk scan loop (`while pos + 8 <= total_len`):
+--      invariant: now.pos ≤ length now.bytes.now
+--      measure:   length now.bytes - now.pos
+--    Strictly decreasing because each valid chunk advances by `8 + chunk_size + (chunk_size & 1) >= 8`.
+--
+-- 2. `wav::parse_wav` sample decode loop (`while i < num_samples`):
+--      invariant: (now.i ≤ now.num_samples) × (now.data_offset + now.num_samples * 2 ≤ length now.bytes.now)
+--                 × (length now.samples ≡ now.i)
+--      measure:   now.num_samples - now.i
+--
+-- 3. `wav::encode_wav` sample encode loop (`while i < num_samples`):
+--      invariant: (now.i ≤ now.num_samples) × (length now.out ≡ 44 + now.i * 2)
+--      measure:   now.num_samples - now.i
+--
+-- 4. `eq::WinampEq::process_sample_ch` 10-band cascade loop (`while b < 10`):
+--      invariant: (now.b ≤ 10) × in_signal_bounds now.y
+--      measure:   10 - now.b
+--
+-- 5. `eq::WinampEq::process_buffer` stereo/mono loops:
+--      stereo measure: now.frames - now.f
+--      mono measure:   now.n - now.i
+--
+-- 6. `spectrum::analyze_spectrum` Goertzel inner loop (`while k < win_len`):
+--      invariant: now.k ≤ now.win_len
+--      measure:   now.win_len - now.k

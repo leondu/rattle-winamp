@@ -1,0 +1,266 @@
+// 10-Band Classic Winamp Spectrum Analyzer (Fixed-Point Q24 Goertzel + ASCII Renderer).
+//
+// Computes real per-band spectral energy at the 10 classic Winamp frequencies:
+// 60, 170, 310, 600, 1000, 3000, 6000, 12000, 14000, 16000 Hz.
+
+use crate::dsp::Q24_ONE;
+use crate::eq::{NUM_BANDS, PI, WINAMP_BAND_LABELS, WINAMP_BANDS_HZ};
+use crate::wav::WavAudio;
+
+pub const SPECTRUM_MAX_BAR_HEIGHT: usize = 12;
+const TARGET_WINDOW_LEN: usize = 4096;
+const MAX_WINDOWS: usize = 16;
+
+#[derive(Copy, Clone)]
+pub struct SpectrumResult {
+    pub band_db: [f64; 10],
+    pub band_bars: [usize; 10],
+    pub windows_analyzed: usize,
+    pub window_len: usize,
+}
+
+/// Pure fixed-point Q24 Goertzel recurrence step:
+///   s0 = x + ((coeff_q24 * s1) >> 24) - s2
+///
+/// With |coeff_q24| <= 2^25 and |s1|, |s2| <= 2^30, coeff_q24 * s1 <= 2^55 << i64::MAX.
+#[total]
+pub fn goertzel_step_q24(coeff_q24: i64, s1: i64, s2: i64, x: i64) -> i64
+    requires coeff_ok { (pos 0 -ℤ pos 33554432 ≤ℤ coeff_q24) × (coeff_q24 ≤ℤ pos 33554432) }
+    requires s1_ok { (pos 0 -ℤ pos 1073741824 ≤ℤ s1) × (s1 ≤ℤ pos 1073741824) }
+    requires s2_ok { (pos 0 -ℤ pos 1073741824 ≤ℤ s2) × (s2 ≤ℤ pos 1073741824) }
+    requires x_ok { (pos 0 -ℤ pos 65536 ≤ℤ x) × (x ≤ℤ pos 65536) }
+{
+    let prod: i64 = (coeff_q24 * s1) >> 24;
+    x + prod - s2
+}
+
+/// Maps a band level in tenths of a decibel ([-600, 0] for -60.0..0.0 dB)
+/// into a discrete spectrum bar height in [0, max_height].
+#[total]
+pub fn db_tenths_to_bar_height(db_tenths: i32, max_height: usize) -> usize
+    requires pos_height { (1 ≤ max_height) × (max_height ≤ 64) }
+    ensures in_range { result ≤ max_height }
+{
+    if db_tenths <= -600 {
+        0
+    } else if db_tenths >= 0 {
+        max_height
+    } else {
+        let shifted: usize = (db_tenths + 600) as usize; // 1..=599
+        let h: usize = (shifted * max_height + 300) / 600;
+        if h > max_height {
+            max_height
+        } else {
+            h
+        }
+    }
+}
+
+/// Computes the 10-band Winamp spectrum across `audio` using Hann-windowed Q24 Goertzel.
+#[total]
+pub fn analyze_spectrum(audio: &WavAudio) -> SpectrumResult {
+    let ch = if audio.channels == 0 { 1 } else { audio.channels as usize };
+    let total_frames = audio.samples.len() / ch;
+
+    if total_frames < 16 || audio.sample_rate == 0 {
+        return SpectrumResult {
+            band_db: [-60.0; 10],
+            band_bars: [0; 10],
+            windows_analyzed: 0,
+            window_len: 0,
+        };
+    }
+
+    let win_len = if total_frames < TARGET_WINDOW_LEN {
+        total_frames
+    } else {
+        TARGET_WINDOW_LEN
+    };
+
+    // Choose up to MAX_WINDOWS evenly spaced windows across the audio.
+    let num_windows = if total_frames <= win_len {
+        1
+    } else {
+        let possible = total_frames / win_len;
+        if possible > MAX_WINDOWS {
+            MAX_WINDOWS
+        } else if possible == 0 {
+            1
+        } else {
+            possible
+        }
+    };
+
+    // Precompute Hann window in Q15.
+    let mut hann_q15: Vec<i64> = Vec::with_capacity(win_len);
+    let denom = if win_len > 1 { (win_len - 1) as f64 } else { 1.0 };
+    let mut n: usize = 0;
+    while n < win_len {
+        let w = 0.5 * (1.0 - (2.0 * PI * (n as f64) / denom).cos());
+        let wq = (w * 32768.0 + 0.5) as i64;
+        hann_q15.push(wq);
+        n += 1;
+    }
+
+    // Precompute Q24 Goertzel coefficients for the 10 Winamp frequencies.
+    let fs = audio.sample_rate as f64;
+    let mut coeffs_q24: [i64; 10] = [0; 10];
+    let mut coeffs_f64: [f64; 10] = [0.0; 10];
+    let mut b: usize = 0;
+    while b < NUM_BANDS {
+        let freq = WINAMP_BANDS_HZ[b];
+        if freq < fs * 0.495 {
+            let omega = 2.0 * PI * freq / fs;
+            let c = 2.0 * omega.cos();
+            coeffs_f64[b] = c;
+            let cq = if c >= 0.0 {
+                (c * (Q24_ONE as f64) + 0.5) as i64
+            } else {
+                (c * (Q24_ONE as f64) - 0.5) as i64
+            };
+            coeffs_q24[b] = cq;
+        }
+        b += 1;
+    }
+
+    let mut sum_power: [f64; 10] = [0.0; 10];
+    let mut windowed: Vec<i64> = Vec::with_capacity(win_len);
+
+    // Coherent gain of Hann window is 0.5, DFT peak for full-scale sine is (N/2)*0.5*32768.
+    let ref_mag = (win_len as f64) * 32768.0 * 0.25;
+    let inv_ref_power = 1.0 / (ref_mag * ref_mag);
+
+    let max_start = total_frames - win_len;
+    let mut w_idx: usize = 0;
+    while w_idx < num_windows {
+        let start_frame = if num_windows == 1 {
+            0
+        } else {
+            (w_idx * max_start) / (num_windows - 1)
+        };
+
+        windowed.clear();
+        let mut i: usize = 0;
+        while i < win_len {
+            let frame = start_frame + i;
+            let mono: i64 = if ch == 2 {
+                let idx = frame * 2;
+                ((audio.samples[idx] as i64) + (audio.samples[idx + 1] as i64)) >> 1
+            } else {
+                audio.samples[frame] as i64
+            };
+            windowed.push((mono * hann_q15[i]) >> 15);
+            i += 1;
+        }
+
+        let mut band: usize = 0;
+        while band < NUM_BANDS {
+            let freq = WINAMP_BANDS_HZ[band];
+            if freq < fs * 0.495 {
+                let c_q24 = coeffs_q24[band];
+                let mut s1: i64 = 0;
+                let mut s2: i64 = 0;
+                let mut k: usize = 0;
+                while k < win_len {
+                    let s0 = goertzel_step_q24(c_q24, s1, s2, windowed[k]);
+                    s2 = s1;
+                    s1 = s0;
+                    k += 1;
+                }
+                let s1_f = s1 as f64;
+                let s2_f = s2 as f64;
+                let p = s1_f * s1_f + s2_f * s2_f - coeffs_f64[band] * s1_f * s2_f;
+                if p > 0.0 {
+                    sum_power[band] += p * inv_ref_power;
+                }
+            }
+            band += 1;
+        }
+
+        w_idx += 1;
+    }
+
+    let mut band_db: [f64; 10] = [-60.0; 10];
+    let mut band_bars: [usize; 10] = [0; 10];
+    let mut band: usize = 0;
+    while band < NUM_BANDS {
+        let avg_p = sum_power[band] / (num_windows as f64);
+        let db = if avg_p <= 1e-6 {
+            -60.0
+        } else {
+            let raw = 10.0 * avg_p.log10();
+            if raw < -60.0 {
+                -60.0
+            } else if raw > 0.0 {
+                0.0
+            } else {
+                raw
+            }
+        };
+        band_db[band] = db;
+        let db_tenths = if db >= 0.0 {
+            (db * 10.0 + 0.5) as i32
+        } else {
+            (db * 10.0 - 0.5) as i32
+        };
+        band_bars[band] = db_tenths_to_bar_height(db_tenths, SPECTRUM_MAX_BAR_HEIGHT);
+        band += 1;
+    }
+
+    SpectrumResult {
+        band_db,
+        band_bars,
+        windows_analyzed: num_windows,
+        window_len: win_len,
+    }
+}
+
+/// Renders a classic Winamp 10-band ASCII spectrum visualizer with dB readout.
+#[unconfined]
+pub fn print_spectrum(spec: &SpectrumResult) {
+    println!("+--------------------------------------------------------------------------+");
+    println!("| WINAMP 10-BAND SPECTRUM ANALYZER ({:>2} windows x {:>4} samples)            |",
+             spec.windows_analyzed, spec.window_len);
+    println!("+--------------------------------------------------------------------------+");
+
+    let mut row: usize = SPECTRUM_MAX_BAR_HEIGHT;
+    while row > 0 {
+        let row_db: i32 = -((SPECTRUM_MAX_BAR_HEIGHT - row) as i32) * 5;
+        let mut line = format!("| {:>3}dB |", row_db);
+        let mut b: usize = 0;
+        while b < NUM_BANDS {
+            let h = spec.band_bars[b];
+            if h == row {
+                line.push_str(" ===  ");
+            } else if h > row {
+                line.push_str(" ###  ");
+            } else {
+                line.push_str("  .   ");
+            }
+            b += 1;
+        }
+        line.push_str("      |");
+        println!("{}", line);
+        row -= 1;
+    }
+
+    println!("+-------+------------------------------------------------------------------+");
+    let mut lbl_line = String::from("|  Hz   |");
+    let mut b: usize = 0;
+    while b < NUM_BANDS {
+        lbl_line.push_str(&format!("{:>4}  ", WINAMP_BAND_LABELS[b]));
+        b += 1;
+    }
+    lbl_line.push_str("      |");
+    println!("{}", lbl_line);
+
+    let mut db_line = String::from("|  dB   |");
+    b = 0;
+    while b < NUM_BANDS {
+        db_line.push_str(&format!("{:>5.1} ", spec.band_db[b]));
+        b += 1;
+    }
+    db_line.push_str("      |");
+    println!("{}", db_line);
+    println!("+--------------------------------------------------------------------------+");
+}

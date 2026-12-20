@@ -1,0 +1,55 @@
+-- Proof obligations and default tactic configuration for `rattle_winamp`.
+--
+-- When verified under Bazel (`bazel build //:rattle_winamp`), AnTT checks every
+-- goal generated from the contracts in `src/*.rt` using `default_tactic` plus
+-- any custom branch/induction proofs listed below.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Numbers.Integers.Signed use signed
+from std.List use append-nil, append_assoc
+
+-- Default tactic ruleset combining Rattle's core `auto` tactic, signed integer
+-- arithmetic rules (`signed`), and list concatenation normalization.
+pub ruleset default_tactic = (auto, signed, append-nil, append_assoc)
+
+-- Proof obligation checklist covered by `src/*.rt` contracts:
+--
+-- [dsp::clamp_i16]
+--   - `bounds`:  -32768 <= result <= 32767 (3-way branch split on x < -32768, x > 32767, else)
+--   - `exact`:   result ≡ specs.clamp_i16 x
+--   - cast `x as i16`: proved safe in else branch since -32768 <= x <= 32767
+--
+-- [dsp::clamp_i32]
+--   - `bounds`:  lo <= result <= hi given `requires ordered { lo <= hi }`
+--   - cast `x as i32`: proved safe in else branch since lo <= x <= hi
+--
+-- [dsp::mul_q24]
+--   - `a * b` no i64 overflow: |a|, |b| <= 2^30 => |a * b| <= 2^60 < 2^63 - 1
+--   - `>> 24` shift amount 24 < 64
+--   - `result_bound`: |result| <= 2^36
+--
+-- [dsp::soft_limit_i16]
+--   - Positive knee: excess > 0 => excess + 4095 > 0 (no div-by-zero),
+--     0 <= (4095 * excess) / (excess + 4095) < 4095 => 28672 <= out < 32767
+--   - Negative knee: symmetric => -32768 < out <= -28672
+--   - Linear region: |x| <= 28672 => cast `x as i16` exact and in bounds
+--
+-- [wav::read_u16_le, wav::read_i16_le, wav::read_u32_le, wav::match_tag4]
+--   - All slice indices `offset`, `offset + 1`, `offset + 2`, `offset + 3`
+--     discharged from `requires in_bounds`.
+--
+-- [wav::encode_wav]
+--   - `exact_len`: 44 header bytes + 2 * samples.len() payload bytes, no u32 overflow
+--     from `requires size_fits`.
+--
+-- [eq::biquad_step]
+--   - 5-term i64 MAC cannot overflow: each |coeff * state| <= 2^27 * 2^27 = 2^54,
+--     sum <= 5 * 2^54 < 2^57 << 2^63 - 1.
+--   - `out_ok` & `next_state_ok`: preserved inductively by `clamp_signal_q8`.
+--
+-- [spectrum::goertzel_step_q24, spectrum::db_tenths_to_bar_height]
+--   - Goertzel product |coeff_q24 * s1| <= 2^25 * 2^30 = 2^55 << 2^63 - 1.
+--   - `db_tenths_to_bar_height`: strictly bounded by `result <= max_height`.
