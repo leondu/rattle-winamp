@@ -11,6 +11,11 @@
 /bench/measure
 /bench/fixtures/*.wav
 /bench/out/*.wav
+/demo/tracks/*.wav
+
+# Python bytecode
+__pycache__/
+*.pyc
 
 # Local upstream Rattle reference docs (copied locally for development)
 /docs/rattle-ref/
@@ -18,3 +23,6 @@
 # OS / Editor
 .DS_Store
 *.swp
+
+# Demo recordings (MP4 kept out of git; GIF lives in assets/)
+*.mp4
