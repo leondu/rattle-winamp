@@ -108,6 +108,88 @@ def assert_no_path_leak(msg: str) -> None:
         assert forbidden not in msg, f"Error response leaked server path '{forbidden}': {msg}"
 
 
+def assert_wav_range_support(url: str, full_wav: bytes, label: str) -> None:
+    total = len(full_wav)
+    assert total >= 2048, f"{label}: WAV too small ({total} bytes) for range tests"
+
+    # 1. No-Range GET -> 200 OK with Accept-Ranges: bytes and audio/wav
+    status, body, headers = http_get(url)
+    h = {k.lower(): v for k, v in headers.items()}
+    assert status == 200, f"{label}: no-Range GET returned {status}"
+    assert h.get("accept-ranges") == "bytes", f"{label}: missing Accept-Ranges: bytes (got {h.get('accept-ranges')!r})"
+    assert h.get("content-type", "").split(";")[0].strip().lower() == "audio/wav", (
+        f"{label}: unexpected Content-Type {h.get('content-type')!r}"
+    )
+    assert body == full_wav, f"{label}: full GET body mismatch"
+
+    # 2. GET Range: bytes=0-1023 -> 206 Partial Content + exact 1024 bytes
+    status_r, part, headers_r = http_get(url, headers={"Range": "bytes=0-1023"})
+    hr = {k.lower(): v for k, v in headers_r.items()}
+    assert status_r == 206, f"{label}: GET Range 0-1023 returned {status_r}"
+    assert hr.get("content-range") == f"bytes 0-1023/{total}", (
+        f"{label}: unexpected Content-Range {hr.get('content-range')!r}"
+    )
+    assert hr.get("accept-ranges") == "bytes", f"{label}: 206 missing Accept-Ranges: bytes"
+    assert hr.get("content-type", "").split(";")[0].strip().lower() == "audio/wav", (
+        f"{label}: 206 unexpected Content-Type {hr.get('content-type')!r}"
+    )
+    assert hr.get("content-length") == "1024", f"{label}: 206 unexpected Content-Length {hr.get('content-length')!r}"
+    assert len(part) == 1024 and part == full_wav[:1024], f"{label}: 206 body mismatch (len={len(part)})"
+
+    # 3. HEAD with Range: bytes=0-1023 -> 206 headers and empty body
+    status_h, body_h, headers_h = http_head(url, headers={"Range": "bytes=0-1023"})
+    hh = {k.lower(): v for k, v in headers_h.items()}
+    assert status_h == 206, f"{label}: HEAD Range 0-1023 returned {status_h}"
+    assert body_h == b"", f"{label}: HEAD Range returned non-empty body ({len(body_h)} bytes)"
+    assert hh.get("content-range") == f"bytes 0-1023/{total}", (
+        f"{label}: HEAD unexpected Content-Range {hh.get('content-range')!r}"
+    )
+    assert hh.get("accept-ranges") == "bytes", f"{label}: HEAD 206 missing Accept-Ranges: bytes"
+    assert hh.get("content-type", "").split(";")[0].strip().lower() == "audio/wav", (
+        f"{label}: HEAD 206 unexpected Content-Type {hh.get('content-type')!r}"
+    )
+    assert hh.get("content-length") == "1024", f"{label}: HEAD 206 Content-Length {hh.get('content-length')!r}"
+
+    # 4. Suffix range: bytes=-512
+    status_s, part_s, headers_s = http_get(url, headers={"Range": "bytes=-512"})
+    hs = {k.lower(): v for k, v in headers_s.items()}
+    assert status_s == 206, f"{label}: suffix range returned {status_s}"
+    assert hs.get("content-range") == f"bytes {total - 512}-{total - 1}/{total}", (
+        f"{label}: suffix Content-Range {hs.get('content-range')!r}"
+    )
+    assert len(part_s) == 512 and part_s == full_wav[-512:], f"{label}: suffix range body mismatch"
+
+    # 5. Open-ended range: bytes=1024-
+    status_o, part_o, headers_o = http_get(url, headers={"Range": "bytes=1024-"})
+    ho = {k.lower(): v for k, v in headers_o.items()}
+    assert status_o == 206, f"{label}: open-ended range returned {status_o}"
+    assert ho.get("content-range") == f"bytes 1024-{total - 1}/{total}", (
+        f"{label}: open-ended Content-Range {ho.get('content-range')!r}"
+    )
+    assert len(part_o) == total - 1024 and part_o == full_wav[1024:], f"{label}: open-ended range body mismatch"
+
+    # 6. Range with spaces: " bytes = 0 - 1023 "
+    status_sp, part_sp, headers_sp = http_get(url, headers={"Range": " bytes = 0 - 1023 "})
+    hsp = {k.lower(): v for k, v in headers_sp.items()}
+    assert status_sp == 206, f"{label}: spaced range returned {status_sp}"
+    assert hsp.get("content-range") == f"bytes 0-1023/{total}", (
+        f"{label}: spaced Content-Range {hsp.get('content-range')!r}"
+    )
+    assert len(part_sp) == 1024 and part_sp == full_wav[:1024], f"{label}: spaced range body mismatch"
+
+    # 7. Unsatisfiable range -> 416 with Content-Range: bytes */<total>
+    req_416 = urllib.request.Request(url, headers={"Range": f"bytes={total + 100}-"}, method="GET")
+    try:
+        urllib.request.urlopen(req_416, timeout=15)
+        raise AssertionError(f"{label}: expected 416 for unsatisfiable range, got 200/206")
+    except urllib.error.HTTPError as err:
+        assert err.code == 416, f"{label}: expected 416, got {err.code}"
+        h416 = {k.lower(): v for k, v in err.headers.items()}
+        assert h416.get("content-range") == f"bytes */{total}", (
+            f"{label}: 416 unexpected Content-Range {h416.get('content-range')!r}"
+        )
+
+
 def expect_http_error(req: urllib.request.Request, expected_code: int, label: str) -> dict:
     try:
         urllib.request.urlopen(req, timeout=15)
@@ -161,16 +243,15 @@ def main() -> int:
     assert not tr0["url"].startswith("/"), f"Track url must be relative for subpath safety, got {tr0['url']!r}"
     print(f"[PASS] GET /api/tracks ({len(tracks)} tracks, binary={tracks_resp['binary']['name']} {tracks_resp['binary']['size_kib']} KiB)")
 
-    # 3. Fetch original track WAV via returned relative URL + Range check
+    # 3. Fetch original track WAV via returned relative URL + full HTTP Range checks
     track_url = urllib.parse.urljoin(base_dir, tr0["url"])
     status, orig_wav, _ = http_get(track_url)
     assert status == 200
     orig_meta = check_wav_bytes(orig_wav)
-    status_r, partial, _ = http_get(track_url, headers={"Range": "bytes=0-43"})
-    assert status_r == 206 and len(partial) == 44, f"Range request failed: status={status_r} len={len(partial)}"
-    print(f"[PASS] GET {tr0['url']} ({len(orig_wav):,} bytes, sr={orig_meta[0]}, ch={orig_meta[1]}, Range 206 OK)")
+    assert_wav_range_support(track_url, orig_wav, tr0["url"])
+    print(f"[PASS] GET/HEAD {tr0['url']} ({len(orig_wav):,} bytes, sr={orig_meta[0]}, ch={orig_meta[1]}, full Range 200/206/416 OK)")
 
-    # 4. Render with kernel preset ('rock')
+    # 4. Render with kernel preset ('rock') + full HTTP Range checks on /api/rendered/<token>.wav
     status, rock_resp = http_post_json(
         f"{base}/api/render",
         {"track_id": track_id, "preset": "rock", "preamp": 1.0, "fps": 25},
@@ -186,9 +267,10 @@ def main() -> int:
     rock_meta = check_wav_bytes(rock_wav)
     assert rock_meta == orig_meta, f"WAV format changed: {orig_meta} -> {rock_meta}"
     assert rock_wav != orig_wav, "Rock EQ processed WAV is identical to input WAV!"
+    assert_wav_range_support(rock_url, rock_wav, rock_resp["audio_url"])
     tel_r = rock_resp["telemetry"]
     print(
-        f"[PASS] POST /api/render (preset=rock): dsp={tel_r['dsp_ms']:.1f}ms "
+        f"[PASS] POST /api/render (preset=rock) + Range 200/206/416: dsp={tel_r['dsp_ms']:.1f}ms "
         f"({tel_r['realtime_x']:.1f}x rt) rss={tel_r['peak_rss_mb']:.2f}MB "
         f"frames={len(rock_resp['frames'])} audio_differs=True"
     )

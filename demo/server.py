@@ -737,39 +737,45 @@ def make_handler(state: DemoState):
             end = file_size - 1
             status = HTTPStatus.OK
 
-            if range_hdr and range_hdr.startswith("bytes="):
-                spec = range_hdr[6:].split(",")[0].strip()
-                if "-" in spec:
-                    s_part, e_part = spec.split("-", 1)
-                    try:
+            if range_hdr is not None:
+                m = re.match(r"^\s*bytes\s*=\s*(.+?)\s*$", range_hdr, re.IGNORECASE)
+                if m:
+                    spec = m.group(1).split(",", 1)[0].strip()
+                    valid_range = False
+                    if "-" in spec:
+                        s_part, e_part = spec.split("-", 1)
+                        s_part = s_part.strip()
+                        e_part = e_part.strip()
                         if s_part:
-                            start = int(s_part)
-                            end = int(e_part) if e_part else file_size - 1
+                            if s_part.isascii() and s_part.isdigit():
+                                start = int(s_part)
+                                if e_part:
+                                    if e_part.isascii() and e_part.isdigit():
+                                        end = int(e_part)
+                                        valid_range = True
+                                else:
+                                    end = file_size - 1
+                                    valid_range = True
                         elif e_part:
-                            suffix = int(e_part)
-                            if suffix <= 0:
-                                raise ValueError("Empty suffix range")
-                            start = max(0, file_size - suffix)
-                            end = file_size - 1
-                        else:
-                            raise ValueError("Empty range")
-                    except ValueError:
+                            if e_part.isascii() and e_part.isdigit():
+                                suffix = int(e_part)
+                                if suffix > 0 and file_size > 0:
+                                    start = max(0, file_size - suffix)
+                                    end = file_size - 1
+                                    valid_range = True
+
+                    if not valid_range or file_size == 0 or start < 0 or start >= file_size or start > end:
                         self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self.send_header("Accept-Ranges", "bytes")
                         self.send_header("Content-Range", f"bytes */{file_size}")
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
 
-                    if start < 0 or start >= file_size or start > end:
-                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                        self.send_header("Content-Range", f"bytes */{file_size}")
-                        self.send_header("Content-Length", "0")
-                        self.end_headers()
-                        return
                     end = min(end, file_size - 1)
                     status = HTTPStatus.PARTIAL_CONTENT
 
-            length = end - start + 1
+            length = max(0, end - start + 1)
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Accept-Ranges", "bytes")
@@ -778,7 +784,7 @@ def make_handler(state: DemoState):
             if status == HTTPStatus.PARTIAL_CONTENT:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
             self.end_headers()
-            if head_only:
+            if head_only or length == 0:
                 return
 
             try:

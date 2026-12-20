@@ -942,6 +942,7 @@
 </style>
 </head>
 <body>
+<audio id="winampAudio" playsinline webkit-playsinline preload="auto" style="display:none;"></audio>
 <div class="page-wrap">
   <div class="winamp-stack" id="winampStack">
     <div class="demo-badge" id="demoBadge">AUTO SHOWCASE</div>
@@ -1175,19 +1176,18 @@
     volume: 0.85,
     balance: 0.0,
 
-    // Playback state
+    // Playback state (HTML5 <audio> for iOS media playback session)
     playing: false,
     paused: false,
     duration: 15.0,
     offsetSec: 0.0,
-    startCtxTime: 0.0,
-    startPerfTime: 0.0,
-    audioBuffer: null,
-    audioCtx: null,
-    sourceNode: null,
-    gainNode: null,
-    pannerNode: null,
+    audioUrl: "",
+    pendingSeek: null,
+    srcSeq: 0,
+    onLoadedMetaHandler: null,
+    unlockingSilent: false,
     audioUnlocked: false,
+    rendering: false,
 
     // Rattle Goertzel spectrum frames
     spectrumFrames: [],
@@ -1204,6 +1204,7 @@
   };
 
   // ==================== DOM REFS ====================
+  const audioEl = document.getElementById("winampAudio");
   const elStack = document.getElementById("winampStack");
   const elPlayIcon = document.getElementById("playStateIcon");
   const elDspLed = document.getElementById("dspLed");
@@ -1347,7 +1348,7 @@
     const frames = state.spectrumFrames;
     let target = null;
 
-    if (state.playing && frames && frames.length > 0) {
+    if (state.playing && (!audioEl.paused || state.pendingSeek !== null) && frames && frames.length > 0) {
       const idx = Math.floor(t * state.spectrumFps) % frames.length;
       target = frames[idx >= 0 ? idx : 0];
     }
@@ -1597,109 +1598,218 @@
     updateAllEqVisuals();
   }
 
-  // ==================== WEB AUDIO ENGINE ====================
-  function ensureAudioContext() {
-    if (!state.audioCtx) {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      state.audioCtx = new AC();
-      state.gainNode = state.audioCtx.createGain();
-      state.gainNode.gain.value = state.volume;
-      if (state.audioCtx.createStereoPanner) {
-        state.pannerNode = state.audioCtx.createStereoPanner();
-        state.pannerNode.pan.value = state.balance;
-        state.gainNode.connect(state.pannerNode);
-        state.pannerNode.connect(state.audioCtx.destination);
-      } else {
-        state.gainNode.connect(state.audioCtx.destination);
-      }
+  // ==================== HTML5 AUDIO ENGINE ====================
+  // 8-sample 16-bit 44.1 kHz mono silent WAV for synchronous iOS gesture unlock
+  // when a user taps Play/Track/Preset before the async render URL is ready.
+  const SILENT_WAV_DATA_URI = "data:audio/wav;base64,UklGRjQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YRAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+  function ensurePlaybackAudioSession() {
+    if (navigator.audioSession) {
+      try {
+        navigator.audioSession.type = "playback";
+      } catch (_) {}
     }
-    return state.audioCtx;
   }
+
+  audioEl.loop = state.repeat;
+  try {
+    audioEl.volume = state.volume;
+  } catch (_) {}
+
+  audioEl.onended = () => {
+    if (state.unlockingSilent || !state.audioUrl) return;
+    if (!state.repeat && state.playing) {
+      stopPlayback(true);
+    }
+  };
+
+  audioEl.addEventListener("playing", () => {
+    if (state.unlockingSilent) return;
+    state.audioUnlocked = true;
+    elAutoplayHint.classList.remove("show");
+  });
 
   function getPlaybackTime() {
-    if (!state.playing) return state.offsetSec;
-    const dur = state.duration || 1.0;
-    let elapsed;
-    if (state.audioCtx && state.audioCtx.state === "running" && state.sourceNode) {
-      elapsed = (state.audioCtx.currentTime - state.startCtxTime) + state.offsetSec;
+    if (state.pendingSeek !== null) {
+      return state.pendingSeek;
+    }
+    if (state.playing) {
+      if (!state.unlockingSilent && Number.isFinite(audioEl.currentTime)) {
+        if (!audioEl.paused || audioEl.currentTime > 0) {
+          return audioEl.currentTime;
+        }
+      }
+      return state.offsetSec;
+    }
+    return state.offsetSec;
+  }
+
+  function safePlayAudio(expectedSrcSeq = state.srcSeq) {
+    ensurePlaybackAudioSession();
+    let p;
+    try {
+      p = audioEl.play();
+    } catch (_) {
+      if (expectedSrcSeq === state.srcSeq && state.playing) {
+        elAutoplayHint.classList.add("show");
+      }
+      return;
+    }
+    if (p && typeof p.then === "function") {
+      p.then(() => {
+        if (expectedSrcSeq !== state.srcSeq) return;
+        state.audioUnlocked = true;
+        elAutoplayHint.classList.remove("show");
+      }).catch(err => {
+        if (expectedSrcSeq !== state.srcSeq) return;
+        if (err && err.name === "AbortError") return;
+        if (state.playing) {
+          elAutoplayHint.classList.add("show");
+        }
+      });
     } else {
-      elapsed = (performance.now() / 1000.0 - state.startPerfTime) + state.offsetSec;
-    }
-    if (state.repeat) {
-      return ((elapsed % dur) + dur) % dur;
-    }
-    if (elapsed >= dur) {
-      stopPlayback(false);
-      return dur;
-    }
-    return Math.max(0, elapsed);
-  }
-
-  function stopSourceOnly() {
-    if (state.sourceNode) {
-      try {
-        state.sourceNode.onended = null;
-        state.sourceNode.stop();
-        state.sourceNode.disconnect();
-      } catch (_) {}
-      state.sourceNode = null;
+      state.audioUnlocked = true;
+      elAutoplayHint.classList.remove("show");
     }
   }
 
-  async function startBufferAt(offsetSec) {
-    const dur = state.duration || 1.0;
-    const pos = Math.max(0, offsetSec % dur);
+  function unlockAudioElementSync() {
+    ensurePlaybackAudioSession();
+    if (state.audioUnlocked || !audioEl.paused) return;
+    if (state.onLoadedMetaHandler) {
+      audioEl.removeEventListener("loadedmetadata", state.onLoadedMetaHandler);
+      state.onLoadedMetaHandler = null;
+    }
+    state.unlockingSilent = true;
+    state.audioUrl = "";
+    audioEl.src = SILENT_WAV_DATA_URI;
+    try {
+      const p = audioEl.play();
+      if (p && typeof p.then === "function") {
+        p.then(() => {
+          state.audioUnlocked = true;
+        }).catch(() => {});
+      } else {
+        state.audioUnlocked = true;
+      }
+    } catch (_) {}
+  }
+
+  function loadAudioSrc(url, resumePos, shouldPlay) {
+    const loadSeq = ++state.srcSeq;
+    if (state.onLoadedMetaHandler) {
+      audioEl.removeEventListener("loadedmetadata", state.onLoadedMetaHandler);
+      state.onLoadedMetaHandler = null;
+    }
+
+    state.unlockingSilent = false;
+    state.audioUrl = url;
+    const pos = Math.max(0.0, resumePos || 0.0);
     state.offsetSec = pos;
-    state.startPerfTime = performance.now() / 1000.0;
+    state.pendingSeek = pos > 0 ? pos : null;
+
+    let playTriggered = false;
+    const onLoadedMeta = () => {
+      if (loadSeq !== state.srcSeq) return;
+      audioEl.removeEventListener("loadedmetadata", onLoadedMeta);
+      if (state.onLoadedMetaHandler === onLoadedMeta) {
+        state.onLoadedMetaHandler = null;
+      }
+
+      const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0
+        ? audioEl.duration
+        : state.duration;
+      if (dur > 0) state.duration = dur;
+
+      const targetPos = state.pendingSeek;
+      state.pendingSeek = null;
+      if (targetPos !== null && targetPos > 0) {
+        const clamped = (dur > 0 && targetPos >= dur)
+          ? 0.0
+          : Math.max(0.0, Math.min(targetPos, Math.max(0.0, dur - 0.05)));
+        try {
+          audioEl.currentTime = clamped;
+        } catch (_) {}
+        state.offsetSec = clamped;
+      }
+
+      if (state.playing && !playTriggered && audioEl.paused) {
+        playTriggered = true;
+        safePlayAudio(loadSeq);
+      }
+    };
+
+    state.onLoadedMetaHandler = onLoadedMeta;
+    audioEl.addEventListener("loadedmetadata", onLoadedMeta);
+    audioEl.loop = state.repeat;
+    try {
+      audioEl.volume = state.volume;
+    } catch (_) {}
+    audioEl.src = url;
+    audioEl.load();
+
+    if (shouldPlay && state.playing && pos === 0) {
+      playTriggered = true;
+      safePlayAudio(loadSeq);
+    }
+  }
+
+  function startAudioAt(offsetSec) {
+    ensurePlaybackAudioSession();
+    const dur = (Number.isFinite(audioEl.duration) && audioEl.duration > 0)
+      ? audioEl.duration
+      : (state.duration || 1.0);
+    const pos = (dur > 0 && offsetSec >= dur) ? 0.0 : Math.max(0.0, offsetSec || 0.0);
+    state.offsetSec = pos;
     state.playing = true;
     state.paused = false;
     updatePlayIcons();
 
-    if (!state.audioBuffer) return;
-
-    const ctx = ensureAudioContext();
-    if (ctx.state === "suspended") {
-      try {
-        await ctx.resume();
-      } catch (_) {}
+    if (!state.audioUrl || state.unlockingSilent) {
+      unlockAudioElementSync();
+      return;
     }
 
-    stopSourceOnly();
-    if (ctx.state === "running") {
-      elAutoplayHint.classList.remove("show");
-      const src = ctx.createBufferSource();
-      src.buffer = state.audioBuffer;
-      src.loop = state.repeat;
-      src.connect(state.gainNode);
-      src.onended = () => {
-        if (state.sourceNode === src && !state.repeat && state.playing) {
-          stopPlayback(true);
-        }
-      };
-      src.start(0, pos);
-      state.sourceNode = src;
-      state.startCtxTime = ctx.currentTime;
-      state.audioUnlocked = true;
+    if (audioEl.readyState >= 1) {
+      state.pendingSeek = null;
+      if (Math.abs((audioEl.currentTime || 0) - pos) > 0.02) {
+        try {
+          audioEl.currentTime = pos;
+        } catch (_) {}
+      }
     } else {
-      // Visual showcase still runs if browser blocks unmuted autoplay before gesture
-      elAutoplayHint.classList.add("show");
+      state.pendingSeek = pos > 0 ? pos : null;
     }
+    safePlayAudio(state.srcSeq);
   }
 
   function pausePlayback() {
     if (!state.playing) return;
     state.offsetSec = getPlaybackTime();
-    stopSourceOnly();
     state.playing = false;
     state.paused = true;
+    try {
+      audioEl.pause();
+    } catch (_) {}
     updatePlayIcons();
   }
 
   function stopPlayback(resetZero = true) {
-    stopSourceOnly();
     state.playing = false;
     state.paused = false;
-    if (resetZero) state.offsetSec = 0.0;
+    state.pendingSeek = null;
+    try {
+      audioEl.pause();
+    } catch (_) {}
+    if (resetZero) {
+      state.offsetSec = 0.0;
+      if (state.audioUrl && !state.unlockingSilent && audioEl.readyState >= 1) {
+        try {
+          audioEl.currentTime = 0.0;
+        } catch (_) {}
+      }
+    }
+    elAutoplayHint.classList.remove("show");
     updatePlayIcons();
   }
 
@@ -1715,20 +1825,23 @@
     document.getElementById("btnPause").classList.toggle("pressed", state.paused);
   }
 
-  // Unlock suspended AudioContext on any user gesture
-  function tryUnlockAudio() {
-    if (state.audioCtx && state.audioCtx.state === "suspended") {
-      state.audioCtx.resume().then(() => {
-        if (state.audioCtx.state === "running") {
-          elAutoplayHint.classList.remove("show");
-          if (state.playing && !state.sourceNode && state.audioBuffer) {
-            startBufferAt(getPlaybackTime());
-          }
-        }
-      }).catch(() => {});
+  // Resume blocked HTML5 audio playback and set iOS playback session on user gesture
+  function tryUnlockAudio(e) {
+    ensurePlaybackAudioSession();
+    if (e && e.target && e.target.closest && e.target.closest("#btnPause, #btnStop")) {
+      return;
+    }
+    if (state.playing && audioEl.paused) {
+      if (state.audioUrl && !state.unlockingSilent) {
+        safePlayAudio(state.srcSeq);
+      } else if (!state.audioUnlocked) {
+        unlockAudioElementSync();
+      }
     }
   }
-  window.addEventListener("pointerdown", tryUnlockAudio);
+  window.addEventListener("pointerdown", ensurePlaybackAudioSession);
+  window.addEventListener("click", tryUnlockAudio);
+  window.addEventListener("touchend", tryUnlockAudio);
   window.addEventListener("keydown", tryUnlockAudio);
 
   // ==================== REAL RATTLE RENDER PIPELINE ====================
@@ -1746,6 +1859,7 @@
     if (!tr) return;
 
     const mySeq = ++state.renderSeq;
+    state.rendering = true;
     elRenderStatus.textContent = "DSP...";
     showError("");
 
@@ -1771,19 +1885,9 @@
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
 
-      // Fetch processed WAV bytes produced by the REAL Rattle binary
-      const wavResp = await fetch(resolveRelUrl(data.audio_url));
-      if (!wavResp.ok) throw new Error(`Audio fetch failed (${wavResp.status})`);
-      const arrayBuf = await wavResp.arrayBuffer();
-      if (mySeq !== state.renderSeq) return;
-
-      const ctx = ensureAudioContext();
-      const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
-      if (mySeq !== state.renderSeq) return;
-
+      const shouldPlay = autoplayAfter || state.playing;
       const resumePos = resetPos ? 0.0 : getPlaybackTime();
-      state.audioBuffer = decoded;
-      state.duration = data.duration_secs || decoded.duration;
+      state.duration = data.duration_secs || state.duration || 1.0;
       state.spectrumFrames = data.frames || [];
       state.spectrumFps = data.fps || 25;
 
@@ -1805,16 +1909,24 @@
       flashDspLed();
       elRenderStatus.textContent = `${tel.dsp_ms.toFixed(1)}ms`;
 
-      if (autoplayAfter || state.playing) {
-        await startBufferAt(resumePos);
+      if (shouldPlay) {
+        state.playing = true;
+        state.paused = false;
+        updatePlayIcons();
       } else {
         state.offsetSec = resumePos;
         drawLcdTime(state.offsetSec);
       }
+
+      loadAudioSrc(resolveRelUrl(data.audio_url), resumePos, shouldPlay);
     } catch (err) {
       if (mySeq !== state.renderSeq) return;
       elRenderStatus.textContent = "ERR";
       showError(err.message || String(err));
+    } finally {
+      if (mySeq === state.renderSeq) {
+        state.rendering = false;
+      }
     }
   }
 
@@ -1845,8 +1957,17 @@
 
   function selectTrack(idx, autoplay = true) {
     if (!state.tracks.length) return;
+    ensurePlaybackAudioSession();
     state.currentTrackIdx = ((idx % state.tracks.length) + state.tracks.length) % state.tracks.length;
     state.offsetSec = 0.0;
+    if (autoplay) {
+      if (!state.audioUnlocked) {
+        unlockAudioElementSync();
+      }
+      state.playing = true;
+      state.paused = false;
+      updatePlayIcons();
+    }
     renderPlaylist();
     updateMarquee();
     renderCurrentTrack(autoplay, true);
@@ -1895,10 +2016,18 @@
   document.getElementById("presetBtns").addEventListener("click", e => {
     const btn = e.target.closest(".eq-preset-btn");
     if (!btn) return;
+    ensurePlaybackAudioSession();
+    if (state.playing && !state.audioUnlocked) {
+      unlockAudioElementSync();
+    }
     applyPreset(btn.dataset.preset, true);
   });
 
   document.getElementById("btnEqOn").addEventListener("click", function () {
+    ensurePlaybackAudioSession();
+    if (state.playing && !state.audioUnlocked) {
+      unlockAudioElementSync();
+    }
     state.eqEnabled = !state.eqEnabled;
     this.classList.toggle("on", state.eqEnabled);
     updateAllEqVisuals();
@@ -1912,15 +2041,23 @@
   });
 
   document.getElementById("btnPlay").addEventListener("click", () => {
-    if (state.audioBuffer) {
-      startBufferAt(state.paused ? state.offsetSec : 0.0);
+    ensurePlaybackAudioSession();
+    if (state.audioUrl && !state.unlockingSilent) {
+      startAudioAt(state.paused ? state.offsetSec : 0.0);
     } else {
-      renderCurrentTrack(true, true);
+      unlockAudioElementSync();
+      state.playing = true;
+      state.paused = false;
+      updatePlayIcons();
+      if (!state.rendering && state.tracks.length > 0) {
+        renderCurrentTrack(true, true);
+      }
     }
   });
   document.getElementById("btnPause").addEventListener("click", () => {
+    ensurePlaybackAudioSession();
     if (state.playing) pausePlayback();
-    else if (state.paused) startBufferAt(state.offsetSec);
+    else if (state.paused) startAudioAt(state.offsetSec);
   });
   document.getElementById("btnStop").addEventListener("click", () => stopPlayback(true));
   document.getElementById("btnPrev").addEventListener("click", () => selectTrack(state.currentTrackIdx - 1, true));
@@ -1929,7 +2066,7 @@
   document.getElementById("btnRepeat").addEventListener("click", function () {
     state.repeat = !state.repeat;
     this.classList.toggle("on", state.repeat);
-    if (state.sourceNode) state.sourceNode.loop = state.repeat;
+    audioEl.loop = state.repeat;
   });
 
   document.getElementById("toggleEqWinBtn").addEventListener("click", function () {
@@ -1950,30 +2087,42 @@
     const v = Number(elVolSlider.value);
     state.volume = v / 100.0;
     elVolVal.textContent = v + "%";
-    if (state.gainNode) state.gainNode.gain.value = state.volume;
+    try {
+      audioEl.volume = state.volume;
+    } catch (_) {}
   });
 
   elBalSlider.addEventListener("input", () => {
     const v = Number(elBalSlider.value);
     state.balance = v / 100.0;
     elBalVal.textContent = v === 0 ? "C" : (v < 0 ? `L${-v}` : `R${v}`);
-    if (state.pannerNode) state.pannerNode.pan.value = state.balance;
   });
 
   elSeekSlider.addEventListener("pointerdown", () => { state.seeking = true; });
+  elSeekSlider.addEventListener("pointercancel", () => { state.seeking = false; });
   elSeekSlider.addEventListener("input", () => {
     const t = (Number(elSeekSlider.value) / 1000.0) * state.duration;
     drawLcdTime(t);
   });
   elSeekSlider.addEventListener("change", () => {
     state.seeking = false;
-    const t = (Number(elSeekSlider.value) / 1000.0) * state.duration;
-    if (state.playing) {
-      startBufferAt(t);
-    } else {
-      state.offsetSec = t;
-      drawLcdTime(t);
+    const dur = (Number.isFinite(audioEl.duration) && audioEl.duration > 0)
+      ? audioEl.duration
+      : (state.duration || 0);
+    const t = Math.max(0, Math.min(dur, (Number(elSeekSlider.value) / 1000.0) * dur));
+    state.offsetSec = t;
+    if (state.audioUrl && !state.unlockingSilent && audioEl.readyState >= 1) {
+      state.pendingSeek = null;
+      try {
+        audioEl.currentTime = t;
+      } catch (_) {}
+    } else if (state.audioUrl && !state.unlockingSilent) {
+      state.pendingSeek = t;
     }
+    if (state.playing && audioEl.paused && state.audioUrl && !state.unlockingSilent) {
+      safePlayAudio(state.srcSeq);
+    }
+    drawLcdTime(t);
   });
 
   // File picker & drag-and-drop
@@ -2094,6 +2243,7 @@
 
   // ==================== BOOTSTRAP ====================
   async function init() {
+    ensurePlaybackAudioSession();
     initEqSliders();
     drawLcdTime(0);
     drawSpectrum(0.016);
