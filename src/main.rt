@@ -20,7 +20,10 @@ use std::time::Instant;
 
 use dsp::{Q24_ONE, clamp_i16, mul_q24, sat_add_i32, soft_limit_i16};
 use eq::{EqPreset, PI, WinampEq};
-use spectrum::{analyze_spectrum, db_tenths_to_bar_height, print_spectrum};
+use spectrum::{
+    DEFAULT_FRAME_WINDOW_LEN, analyze_spectrum, analyze_spectrum_frames, db_tenths_to_bar_height,
+    db_to_level_100, print_spectrum,
+};
 use wav::{WavAudio, WavError, compute_stats, encode_wav, parse_wav, validate_wav_params};
 
 const VERSION_STR: &'static str = "rattle-winamp 0.1.0 (Rattle Audio Kernel, x86_64-linux)";
@@ -34,6 +37,7 @@ fn print_usage() {
     println!("  rattle-winamp info <in.wav>");
     println!("  rattle-winamp spectrum <in.wav>");
     println!("  rattle-winamp process <in.wav> <out.wav> [--preset <name>] [--gain <db>]");
+    println!("  rattle-winamp render <in.wav> <out.wav> [--preset <name>] [--bands g0,...,g9] [--gain <db>] [--fps <n>] [--spectrum-out <path>]");
     println!("  rattle-winamp bench <in.wav> <iters> [--preset <name>] [--gain <db>]");
     println!("Presets: flat, rock, bass, pop, vocal, club, jazz");
 }
@@ -312,6 +316,54 @@ fn cmd_selftest() -> bool {
         failed += 1;
     }
 
+    // Test 5: Custom 10-band gains parsing + WinampEq::from_gains + frame-by-frame Goertzel spectrum
+    let parsed_bands = parse_bands_csv("-9.0,0,0,0,9.0,0,0,0,0,0");
+    let bad_bands = parse_bands_csv("1.0,2.0,3.0");
+    let mut t5_ok = parsed_bands.is_some()
+        && bad_bands.is_none()
+        && db_to_level_100(-60.0) == 0
+        && db_to_level_100(0.0) == 100
+        && db_to_level_100(-30.0) == 50;
+
+    if let Some(custom_gains) = parsed_bands {
+        // Synthesize a 0.25s dual-tone (60 Hz + 1 kHz) and apply custom EQ (-9 dB @ 60 Hz, +9 dB @ 1 kHz)
+        let n_frames: usize = 11025;
+        let mut dual_samples: Vec<i16> = Vec::with_capacity(n_frames);
+        let mut k: usize = 0;
+        while k < n_frames {
+            let t = (k as f64) / 44100.0;
+            let v = (2.0 * PI * 60.0 * t).sin() * 8000.0 + (2.0 * PI * 1000.0 * t).sin() * 8000.0;
+            dual_samples.push(clamp_i16(v as i32));
+            k += 1;
+        }
+        let mut eq_custom = WinampEq::from_gains(44100, &custom_gains, 0.0);
+        let mut custom_out: Vec<i16> = Vec::new();
+        eq_custom.process_buffer(&dual_samples, 1, &mut custom_out);
+        let custom_audio = WavAudio {
+            sample_rate: 44100,
+            channels: 1,
+            samples: custom_out,
+        };
+        let sf = analyze_spectrum_frames(&custom_audio, 25, DEFAULT_FRAME_WINDOW_LEN);
+        if sf.frames.len() < 4 || sf.window_len != DEFAULT_FRAME_WINDOW_LEN {
+            t5_ok = false;
+        } else {
+            // Check middle frame (past filter transient): 1 kHz (band 4) should dominate 60 Hz (band 0)
+            let mid = sf.frames[sf.frames.len() / 2];
+            if mid[4] <= mid[0] + 15 || mid[4] > 100 {
+                t5_ok = false;
+            }
+        }
+    }
+
+    if t5_ok {
+        println!("[PASS] render_custom_bands_and_frame_spectrum");
+        passed += 1;
+    } else {
+        println!("[FAIL] render_custom_bands_and_frame_spectrum");
+        failed += 1;
+    }
+
     println!("selftest summary: {} passed, {} failed", passed, failed);
     failed == 0
 }
@@ -431,6 +483,183 @@ fn cmd_bench(in_path: &str, iters: usize, preset: EqPreset, gain_db: f64) {
 }
 
 #[unconfined]
+fn parse_bands_csv(s: &str) -> Option<[f64; 10]> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut gains: [f64; 10] = [0.0; 10];
+    let mut count: usize = 0;
+    let mut token = String::new();
+    let mut i: usize = 0;
+
+    while i <= len {
+        let at_end = i == len;
+        let is_sep = !at_end && bytes[i] == b',';
+        if at_end || is_sep {
+            if count >= 10 {
+                return None;
+            }
+            if token.is_empty() {
+                return None;
+            }
+            match token.parse::<f64>() {
+                Ok(v) => {
+                    let clamped = if v < -12.0 {
+                        -12.0
+                    } else if v > 12.0 {
+                        12.0
+                    } else {
+                        v
+                    };
+                    gains[count] = clamped;
+                    count += 1;
+                }
+                Err(_) => {
+                    return None;
+                }
+            }
+            token.clear();
+        } else {
+            let b = bytes[i];
+            if b != b' ' && b != b'\t' && b != b'\n' && b != b'\r' {
+                token.push(b as char);
+            }
+        }
+        i += 1;
+    }
+
+    if count == 10 {
+        Some(gains)
+    } else {
+        None
+    }
+}
+
+#[unconfined]
+fn cmd_render(
+    in_path: &str,
+    out_path: &str,
+    preset_label: &str,
+    bands_db: &[f64; 10],
+    gain_db: f64,
+    fps: usize,
+    window_len: usize,
+    spectrum_out: Option<&str>,
+) {
+    let t_total = Instant::now();
+    let (audio, in_bytes) = load_wav_or_exit(in_path);
+
+    let t_eq = Instant::now();
+    let mut eq = WinampEq::from_gains(audio.sample_rate, bands_db, gain_db);
+    let mut out_samples: Vec<i16> = Vec::new();
+    eq.process_buffer(&audio.samples, audio.channels, &mut out_samples);
+    let eq_ms = (t_eq.elapsed().as_micros() as f64) / 1000.0;
+
+    let out_audio = WavAudio {
+        sample_rate: audio.sample_rate,
+        channels: audio.channels,
+        samples: out_samples,
+    };
+
+    let t_spec = Instant::now();
+    let spec_frames = analyze_spectrum_frames(&out_audio, fps, window_len);
+    let spectrum_ms = (t_spec.elapsed().as_micros() as f64) / 1000.0;
+    let dsp_ms = eq_ms + spectrum_ms;
+
+    let out_stats = compute_stats(&out_audio);
+    let encoded = encode_wav(&out_audio);
+    let out_bytes = encoded.len();
+
+    if fs::write(out_path, &encoded).is_err() {
+        eprintln!("error: failed to write output WAV '{}'", out_path);
+        process::exit(1);
+    }
+
+    if let Some(spec_path) = spectrum_out {
+        let mut txt = String::new();
+        let mut f: usize = 0;
+        while f < spec_frames.frames.len() {
+            let row = spec_frames.frames[f];
+            txt.push_str(&format!(
+                "{} {} {} {} {} {} {} {} {} {}\n",
+                row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], row[8], row[9]
+            ));
+            f += 1;
+        }
+        if fs::write(spec_path, txt.as_bytes()).is_err() {
+            eprintln!("error: failed to write spectrum file '{}'", spec_path);
+            process::exit(1);
+        }
+    }
+
+    let total_ms = (t_total.elapsed().as_micros() as f64) / 1000.0;
+    let duration_ms = out_stats.duration_secs * 1000.0;
+    let rt_mult = if dsp_ms > 0.0 {
+        duration_ms / dsp_ms
+    } else {
+        0.0
+    };
+    let eq_rt_mult = if eq_ms > 0.0 {
+        duration_ms / eq_ms
+    } else {
+        0.0
+    };
+
+    // Emit machine-readable JSON on stdout.
+    let mut json = String::new();
+    json.push_str("{");
+    json.push_str(&format!("\"preset\":\"{}\",", preset_label));
+    json.push_str(&format!(
+        "\"bands_db\":[{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}],",
+        bands_db[0],
+        bands_db[1],
+        bands_db[2],
+        bands_db[3],
+        bands_db[4],
+        bands_db[5],
+        bands_db[6],
+        bands_db[7],
+        bands_db[8],
+        bands_db[9]
+    ));
+    json.push_str(&format!("\"gain_db\":{:.2},", gain_db));
+    json.push_str(&format!("\"sample_rate\":{},", out_audio.sample_rate));
+    json.push_str(&format!("\"channels\":{},", out_audio.channels));
+    json.push_str(&format!("\"duration_secs\":{:.4},", out_stats.duration_secs));
+    json.push_str(&format!("\"in_bytes\":{},", in_bytes));
+    json.push_str(&format!("\"out_bytes\":{},", out_bytes));
+    json.push_str(&format!("\"peak_db\":{:.2},", out_stats.peak_db));
+    json.push_str(&format!("\"rms_db\":{:.2},", out_stats.rms_db));
+    json.push_str(&format!("\"eq_ms\":{:.3},", eq_ms));
+    json.push_str(&format!("\"spectrum_ms\":{:.3},", spectrum_ms));
+    json.push_str(&format!("\"dsp_ms\":{:.3},", dsp_ms));
+    json.push_str(&format!("\"total_ms\":{:.3},", total_ms));
+    json.push_str(&format!("\"realtime_x\":{:.1},", rt_mult));
+    json.push_str(&format!("\"eq_realtime_x\":{:.1},", eq_rt_mult));
+    json.push_str(&format!("\"fps\":{},", spec_frames.fps));
+    json.push_str(&format!("\"window_len\":{},", spec_frames.window_len));
+    json.push_str(&format!("\"frame_count\":{}", spec_frames.frames.len()));
+
+    if spectrum_out.is_none() {
+        json.push_str(",\"frames\":[");
+        let mut f: usize = 0;
+        while f < spec_frames.frames.len() {
+            if f > 0 {
+                json.push_str(",");
+            }
+            let row = spec_frames.frames[f];
+            json.push_str(&format!(
+                "[{},{},{},{},{},{},{},{},{},{}]",
+                row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], row[8], row[9]
+            ));
+            f += 1;
+        }
+        json.push_str("]");
+    }
+    json.push_str("}");
+    println!("{}", json);
+}
+
+#[unconfined]
 fn parse_eq_flags(args: &[String], start_idx: usize) -> (EqPreset, f64) {
     let mut preset = EqPreset::Flat;
     let mut gain_db: f64 = 0.0;
@@ -505,6 +734,125 @@ fn main() {
         }
         let (preset, gain_db) = parse_eq_flags(&args, 4);
         cmd_process(args[2].as_str(), args[3].as_str(), preset, gain_db);
+    } else if cmd == "render" {
+        if args.len() < 4 {
+            eprintln!("usage: rattle-winamp render <in.wav> <out.wav> [--preset <name>] [--bands g0,...,g9] [--gain <db>] [--fps <n>] [--window <n>] [--spectrum-out <path>]");
+            process::exit(2);
+        }
+        let mut bands_db = EqPreset::Flat.band_gains_db();
+        let mut preset_label = String::from("flat");
+        let mut has_custom_bands = false;
+        let mut gain_db: f64 = 0.0;
+        let mut fps: usize = 25;
+        let mut window_len: usize = DEFAULT_FRAME_WINDOW_LEN;
+        let mut spectrum_out_path = String::new();
+        let mut has_spectrum_out = false;
+
+        let mut i: usize = 4;
+        while i < args.len() {
+            let flag = args[i].as_str();
+            if flag == "--preset" {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --preset requires a value");
+                    process::exit(2);
+                }
+                match EqPreset::from_name(args[i + 1].as_str()) {
+                    Some(p) => {
+                        if !has_custom_bands {
+                            bands_db = p.band_gains_db();
+                            preset_label = String::from(p.name());
+                        }
+                    }
+                    None => {
+                        eprintln!("error: unknown preset '{}' (valid: flat, rock, bass, pop, vocal, club, jazz)", args[i + 1]);
+                        process::exit(2);
+                    }
+                }
+                i += 2;
+            } else if flag == "--bands" {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --bands requires 10 comma-separated dB values");
+                    process::exit(2);
+                }
+                match parse_bands_csv(args[i + 1].as_str()) {
+                    Some(b) => {
+                        bands_db = b;
+                        preset_label = String::from("custom");
+                        has_custom_bands = true;
+                    }
+                    None => {
+                        eprintln!("error: --bands expects exactly 10 comma-separated numbers, got '{}'", args[i + 1]);
+                        process::exit(2);
+                    }
+                }
+                i += 2;
+            } else if flag == "--gain" {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --gain requires a numeric dB value");
+                    process::exit(2);
+                }
+                match args[i + 1].parse::<f64>() {
+                    Ok(g) => gain_db = g,
+                    Err(_) => {
+                        eprintln!("error: invalid --gain value '{}'", args[i + 1]);
+                        process::exit(2);
+                    }
+                }
+                i += 2;
+            } else if flag == "--fps" {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --fps requires a positive integer");
+                    process::exit(2);
+                }
+                match args[i + 1].parse::<usize>() {
+                    Ok(v) => fps = v,
+                    Err(_) => {
+                        eprintln!("error: invalid --fps value '{}'", args[i + 1]);
+                        process::exit(2);
+                    }
+                }
+                i += 2;
+            } else if flag == "--window" {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --window requires a positive integer");
+                    process::exit(2);
+                }
+                match args[i + 1].parse::<usize>() {
+                    Ok(v) => window_len = v,
+                    Err(_) => {
+                        eprintln!("error: invalid --window value '{}'", args[i + 1]);
+                        process::exit(2);
+                    }
+                }
+                i += 2;
+            } else if flag == "--spectrum-out" {
+                if i + 1 >= args.len() {
+                    eprintln!("error: --spectrum-out requires a file path");
+                    process::exit(2);
+                }
+                spectrum_out_path = args[i + 1].clone();
+                has_spectrum_out = true;
+                i += 2;
+            } else {
+                eprintln!("error: unexpected argument '{}'", flag);
+                process::exit(2);
+            }
+        }
+        let spec_opt = if has_spectrum_out {
+            Some(spectrum_out_path.as_str())
+        } else {
+            None
+        };
+        cmd_render(
+            args[2].as_str(),
+            args[3].as_str(),
+            preset_label.as_str(),
+            &bands_db,
+            gain_db,
+            fps,
+            window_len,
+            spec_opt,
+        );
     } else if cmd == "bench" {
         if args.len() < 4 {
             eprintln!("usage: rattle-winamp bench <in.wav> <iters> [--preset <name>] [--gain <db>]");

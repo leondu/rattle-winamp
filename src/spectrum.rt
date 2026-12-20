@@ -9,6 +9,7 @@ use crate::wav::WavAudio;
 
 pub const SPECTRUM_MAX_BAR_HEIGHT: usize = 12;
 const TARGET_WINDOW_LEN: usize = 4096;
+pub const DEFAULT_FRAME_WINDOW_LEN: usize = 2048;
 const MAX_WINDOWS: usize = 16;
 
 #[derive(Copy, Clone)]
@@ -17,6 +18,20 @@ pub struct SpectrumResult {
     pub band_bars: [usize; 10],
     pub windows_analyzed: usize,
     pub window_len: usize,
+}
+
+#[derive(Copy, Clone)]
+pub struct GoertzelBank {
+    pub coeffs_q24: [i64; 10],
+    pub coeffs_f64: [f64; 10],
+    pub valid_band: [bool; 10],
+}
+
+#[derive(Drop, Clone)]
+pub struct SpectrumFrames {
+    pub fps: usize,
+    pub window_len: usize,
+    pub frames: Vec<[u8; 10]>,
 }
 
 /// Pure fixed-point Q24 Goertzel recurrence step:
@@ -56,6 +71,124 @@ pub fn db_tenths_to_bar_height(db_tenths: i32, max_height: usize) -> usize
     }
 }
 
+/// Maps a decibel value in [-60.0, 0.0] into a normalized 0..=100 band level.
+#[total]
+pub fn db_to_level_100(db: f64) -> u8
+    ensures in_range { result ≤ 100 }
+{
+    if db <= -60.0 {
+        0
+    } else if db >= 0.0 {
+        100
+    } else {
+        let scaled = ((db + 60.0) * 100.0 / 60.0 + 0.5) as i32;
+        if scaled < 0 {
+            0
+        } else if scaled > 100 {
+            100
+        } else {
+            scaled as u8
+        }
+    }
+}
+
+/// Converts normalized band power to clamped decibels in [-60.0, 0.0].
+#[total]
+pub fn power_to_db(power: f64) -> f64 {
+    if power <= 1e-6 {
+        -60.0
+    } else {
+        let raw = 10.0 * power.log10();
+        if raw < -60.0 {
+            -60.0
+        } else if raw > 0.0 {
+            0.0
+        } else {
+            raw
+        }
+    }
+}
+
+/// Precomputes Q24 and f64 Goertzel coefficients for the 10 classic Winamp frequencies.
+#[total]
+pub fn build_goertzel_bank(sample_rate: u32) -> GoertzelBank {
+    let fs = sample_rate as f64;
+    let mut coeffs_q24: [i64; 10] = [0; 10];
+    let mut coeffs_f64: [f64; 10] = [0.0; 10];
+    let mut valid_band: [bool; 10] = [false; 10];
+    let mut b: usize = 0;
+    while b < NUM_BANDS {
+        let freq = WINAMP_BANDS_HZ[b];
+        if sample_rate > 0 && freq < fs * 0.495 {
+            let omega = 2.0 * PI * freq / fs;
+            let c = 2.0 * omega.cos();
+            coeffs_f64[b] = c;
+            let cq = if c >= 0.0 {
+                (c * (Q24_ONE as f64) + 0.5) as i64
+            } else {
+                (c * (Q24_ONE as f64) - 0.5) as i64
+            };
+            coeffs_q24[b] = cq;
+            valid_band[b] = true;
+        }
+        b += 1;
+    }
+    GoertzelBank {
+        coeffs_q24,
+        coeffs_f64,
+        valid_band,
+    }
+}
+
+/// Precomputes a Hann window of length `win_len` in Q15 fixed-point.
+#[total]
+pub fn build_hann_window_q15(win_len: usize) -> Vec<i64> {
+    let mut hann_q15: Vec<i64> = Vec::with_capacity(win_len);
+    let denom = if win_len > 1 { (win_len - 1) as f64 } else { 1.0 };
+    let mut n: usize = 0;
+    while n < win_len {
+        let w = 0.5 * (1.0 - (2.0 * PI * (n as f64) / denom).cos());
+        let wq = (w * 32768.0 + 0.5) as i64;
+        hann_q15.push(wq);
+        n += 1;
+    }
+    hann_q15
+}
+
+/// Evaluates the 10-band Q24 Goertzel bank over one Hann-windowed mono buffer.
+#[total]
+pub fn evaluate_window_power(
+    windowed: &[i64],
+    bank: &GoertzelBank,
+    inv_ref_power: f64,
+) -> [f64; 10] {
+    let win_len = windowed.len();
+    let mut power: [f64; 10] = [0.0; 10];
+    let mut band: usize = 0;
+    while band < NUM_BANDS {
+        if bank.valid_band[band] {
+            let c_q24 = bank.coeffs_q24[band];
+            let mut s1: i64 = 0;
+            let mut s2: i64 = 0;
+            let mut k: usize = 0;
+            while k < win_len {
+                let s0 = goertzel_step_q24(c_q24, s1, s2, windowed[k]);
+                s2 = s1;
+                s1 = s0;
+                k += 1;
+            }
+            let s1_f = s1 as f64;
+            let s2_f = s2 as f64;
+            let p = s1_f * s1_f + s2_f * s2_f - bank.coeffs_f64[band] * s1_f * s2_f;
+            if p > 0.0 {
+                power[band] = p * inv_ref_power;
+            }
+        }
+        band += 1;
+    }
+    power
+}
+
 /// Computes the 10-band Winamp spectrum across `audio` using Hann-windowed Q24 Goertzel.
 #[total]
 pub fn analyze_spectrum(audio: &WavAudio) -> SpectrumResult {
@@ -91,37 +224,8 @@ pub fn analyze_spectrum(audio: &WavAudio) -> SpectrumResult {
         }
     };
 
-    // Precompute Hann window in Q15.
-    let mut hann_q15: Vec<i64> = Vec::with_capacity(win_len);
-    let denom = if win_len > 1 { (win_len - 1) as f64 } else { 1.0 };
-    let mut n: usize = 0;
-    while n < win_len {
-        let w = 0.5 * (1.0 - (2.0 * PI * (n as f64) / denom).cos());
-        let wq = (w * 32768.0 + 0.5) as i64;
-        hann_q15.push(wq);
-        n += 1;
-    }
-
-    // Precompute Q24 Goertzel coefficients for the 10 Winamp frequencies.
-    let fs = audio.sample_rate as f64;
-    let mut coeffs_q24: [i64; 10] = [0; 10];
-    let mut coeffs_f64: [f64; 10] = [0.0; 10];
-    let mut b: usize = 0;
-    while b < NUM_BANDS {
-        let freq = WINAMP_BANDS_HZ[b];
-        if freq < fs * 0.495 {
-            let omega = 2.0 * PI * freq / fs;
-            let c = 2.0 * omega.cos();
-            coeffs_f64[b] = c;
-            let cq = if c >= 0.0 {
-                (c * (Q24_ONE as f64) + 0.5) as i64
-            } else {
-                (c * (Q24_ONE as f64) - 0.5) as i64
-            };
-            coeffs_q24[b] = cq;
-        }
-        b += 1;
-    }
+    let hann_q15 = build_hann_window_q15(win_len);
+    let bank = build_goertzel_bank(audio.sample_rate);
 
     let mut sum_power: [f64; 10] = [0.0; 10];
     let mut windowed: Vec<i64> = Vec::with_capacity(win_len);
@@ -153,27 +257,10 @@ pub fn analyze_spectrum(audio: &WavAudio) -> SpectrumResult {
             i += 1;
         }
 
+        let win_power = evaluate_window_power(&windowed, &bank, inv_ref_power);
         let mut band: usize = 0;
         while band < NUM_BANDS {
-            let freq = WINAMP_BANDS_HZ[band];
-            if freq < fs * 0.495 {
-                let c_q24 = coeffs_q24[band];
-                let mut s1: i64 = 0;
-                let mut s2: i64 = 0;
-                let mut k: usize = 0;
-                while k < win_len {
-                    let s0 = goertzel_step_q24(c_q24, s1, s2, windowed[k]);
-                    s2 = s1;
-                    s1 = s0;
-                    k += 1;
-                }
-                let s1_f = s1 as f64;
-                let s2_f = s2 as f64;
-                let p = s1_f * s1_f + s2_f * s2_f - coeffs_f64[band] * s1_f * s2_f;
-                if p > 0.0 {
-                    sum_power[band] += p * inv_ref_power;
-                }
-            }
+            sum_power[band] += win_power[band];
             band += 1;
         }
 
@@ -185,18 +272,7 @@ pub fn analyze_spectrum(audio: &WavAudio) -> SpectrumResult {
     let mut band: usize = 0;
     while band < NUM_BANDS {
         let avg_p = sum_power[band] / (num_windows as f64);
-        let db = if avg_p <= 1e-6 {
-            -60.0
-        } else {
-            let raw = 10.0 * avg_p.log10();
-            if raw < -60.0 {
-                -60.0
-            } else if raw > 0.0 {
-                0.0
-            } else {
-                raw
-            }
-        };
+        let db = power_to_db(avg_p);
         band_db[band] = db;
         let db_tenths = if db >= 0.0 {
             (db * 10.0 + 0.5) as i32
@@ -212,6 +288,165 @@ pub fn analyze_spectrum(audio: &WavAudio) -> SpectrumResult {
         band_bars,
         windows_analyzed: num_windows,
         window_len: win_len,
+    }
+}
+
+/// Computes frame-by-frame 10-band Goertzel spectrum levels (0..=100) at `fps` frames/sec
+/// using the kernel's own Q24 Goertzel recurrence and Winamp band frequencies.
+///
+/// Uses 3-point fractional-octave probing on bands 2..9 plus constant-Q bandwidth
+/// weighting ((f / 60)^0.75) so real polyphonic music dances naturally across all 10 bars
+/// just like a classic logarithmic-bin Winamp spectrum analyzer.
+#[total]
+pub fn analyze_spectrum_frames(
+    audio: &WavAudio,
+    fps_req: usize,
+    window_req: usize,
+) -> SpectrumFrames {
+    let fps = if fps_req == 0 {
+        25
+    } else if fps_req > 120 {
+        120
+    } else {
+        fps_req
+    };
+
+    let ch = if audio.channels == 0 { 1 } else { audio.channels as usize };
+    let total_frames = audio.samples.len() / ch;
+    if total_frames < 16 || audio.sample_rate == 0 {
+        return SpectrumFrames {
+            fps,
+            window_len: 0,
+            frames: Vec::new(),
+        };
+    }
+
+    let target_win = if window_req < 16 {
+        DEFAULT_FRAME_WINDOW_LEN
+    } else if window_req > 8192 {
+        8192
+    } else {
+        window_req
+    };
+    let win_len = if total_frames < target_win {
+        total_frames
+    } else {
+        target_win
+    };
+
+    let hann_q15 = build_hann_window_q15(win_len);
+    let fs = audio.sample_rate as f64;
+    let ref_mag = (win_len as f64) * 32768.0 * 0.25;
+    let inv_ref_power = 1.0 / (ref_mag * ref_mag);
+
+    // Precompute up to 3 Goertzel sub-probes per band (center, -7%, +7%) for musical band coverage
+    // and constant-Q perceptual bandwidth gain ((f / 60)^0.75 in power).
+    let mut probe_count: [usize; 10] = [1; 10];
+    let mut probe_q24: [[i64; 3]; 10] = [[0; 3]; 10];
+    let mut probe_f64: [[f64; 3]; 10] = [[0.0; 3]; 10];
+    let mut bw_gain: [f64; 10] = [1.0; 10];
+
+    let mut b: usize = 0;
+    while b < NUM_BANDS {
+        let base_f = WINAMP_BANDS_HZ[b];
+        bw_gain[b] = (base_f / 60.0).powf(0.85);
+        let mults: [f64; 3] = if b < 2 {
+            [1.0, 1.0, 1.0]
+        } else {
+            [0.92, 1.0, 1.08]
+        };
+        let n_p: usize = if b < 2 { 1 } else { 3 };
+        let mut p_idx: usize = 0;
+        let mut valid_n: usize = 0;
+        while p_idx < n_p {
+            let f = base_f * mults[p_idx];
+            if f > 0.0 && f < fs * 0.495 {
+                let omega = 2.0 * PI * f / fs;
+                let c = 2.0 * omega.cos();
+                probe_f64[b][valid_n] = c;
+                let cq = if c >= 0.0 {
+                    (c * (Q24_ONE as f64) + 0.5) as i64
+                } else {
+                    (c * (Q24_ONE as f64) - 0.5) as i64
+                };
+                probe_q24[b][valid_n] = cq;
+                valid_n += 1;
+            }
+            p_idx += 1;
+        }
+        probe_count[b] = valid_n;
+        b += 1;
+    }
+
+    let hop_f64 = (audio.sample_rate as f64) / (fps as f64);
+    let est_frames = ((total_frames as f64) / hop_f64) as usize + 1;
+    let mut out_frames: Vec<[u8; 10]> = Vec::with_capacity(est_frames);
+    let mut windowed: Vec<i64> = Vec::with_capacity(win_len);
+
+    let mut f_idx: usize = 0;
+    loop {
+        let start_frame = ((f_idx as f64) * hop_f64) as usize;
+        if start_frame >= total_frames {
+            break;
+        }
+
+        windowed.clear();
+        let mut i: usize = 0;
+        while i < win_len {
+            let sample_frame = start_frame + i;
+            if sample_frame < total_frames {
+                let mono: i64 = if ch == 2 {
+                    let idx = sample_frame * 2;
+                    ((audio.samples[idx] as i64) + (audio.samples[idx + 1] as i64)) >> 1
+                } else {
+                    audio.samples[sample_frame] as i64
+                };
+                windowed.push((mono * hann_q15[i]) >> 15);
+            } else {
+                windowed.push(0);
+            }
+            i += 1;
+        }
+
+        let mut levels: [u8; 10] = [0; 10];
+        let mut band: usize = 0;
+        while band < NUM_BANDS {
+            let n_p = probe_count[band];
+            if n_p > 0 {
+                let mut sum_p: f64 = 0.0;
+                let mut p_idx: usize = 0;
+                while p_idx < n_p {
+                    let c_q24 = probe_q24[band][p_idx];
+                    let mut s1: i64 = 0;
+                    let mut s2: i64 = 0;
+                    let mut k: usize = 0;
+                    while k < win_len {
+                        let s0 = goertzel_step_q24(c_q24, s1, s2, windowed[k]);
+                        s2 = s1;
+                        s1 = s0;
+                        k += 1;
+                    }
+                    let s1_f = s1 as f64;
+                    let s2_f = s2 as f64;
+                    let p = s1_f * s1_f + s2_f * s2_f - probe_f64[band][p_idx] * s1_f * s2_f;
+                    if p > 0.0 {
+                        sum_p += p * inv_ref_power;
+                    }
+                    p_idx += 1;
+                }
+                let scaled_p = (sum_p / (n_p as f64)) * bw_gain[band];
+                levels[band] = db_to_level_100(power_to_db(scaled_p));
+            }
+            band += 1;
+        }
+        out_frames.push(levels);
+        f_idx += 1;
+    }
+
+    SpectrumFrames {
+        fps,
+        window_len: win_len,
+        frames: out_frames,
     }
 }
 
