@@ -4,8 +4,52 @@
 
 A modern, ultra-lightweight "Winamp" audio processing kernel written in Anthropic's [Rattle](https://github.com/anthropics/rattle) programming language.
 
-- **v0.1 (current):** x86-64 Linux fixed-point DSP core + CLI (`260.9 KiB` stripped static binary, `0.216 ms` cold start, `1.19 MB` idle RSS, `331.0x` realtime 10-band EQ + limiter on 44.1 kHz stereo WAV).
+![Rattle-Winamp Demo](assets/winamp-demo.gif)
+
+- **v0.1 (current):** x86-64 Linux fixed-point DSP core + CLI (`260.9 KiB` initial v0.1 CLI / `345.1 KiB` with `render` + frame-by-frame Goertzel JSON, `0.216 ms` cold start, `1.19 MB` idle RSS, `331.0x` realtime 10-band EQ + limiter on 44.1 kHz stereo WAV) + interactive **Classic Winamp 2.x Web Player Demo** backed 100% by the real compiled Rattle binary.
 - **Direction:** Keep the audio DSP and parsing core small, statically compiled, and contract-annotated in Rattle; later wrap it in a thin native macOS Swift/AppKit + CoreAudio desktop shell.
+
+---
+
+## Interactive Classic Winamp 2.x Web Demo
+
+Run the zero-dependency local web player (Python 3 stdlib only, offline, zero CDN) with one command:
+
+```bash
+./demo/run.sh
+```
+
+`demo/run.sh` builds the Rattle binary via `./scripts/build.sh` if missing, deterministically synthesizes 3 royalty-free 44.1 kHz 16-bit stereo demo tracks (`demo/generate_tracks.py`), picks a free port (or `$PORT`), and prints the local URL (append `?demo=1` for the automated 14-second showcase, or `?record=1` for tightly framed capture).
+
+### Web Demo Architecture (100% Real Rattle Backend)
+
+```
+demo/index.html (Classic Winamp 2.x UI: Main + 10-Band EQ + Playlist + Telemetry)
+       │  HTTP JSON / WAV (Web Audio sample-accurate playback + Goertzel canvas)
+       ▼
+demo/server.py (Python 3 stdlib ThreadingHTTPServer)
+       │  vfork+wait4 via bench/measure (unpolluted child Peak RSS)
+       ▼
+build/rattle-winamp-o3-stripped render <in.wav> <out.wav> --bands ... --gain ... --fps 25
+       │  10-band Q24 biquad EQ + Q15 preamp + soft limiter + 25 fps Q24 Goertzel spectrum
+       ▼
+Processed WAV + frame-by-frame 10-band spectrum + live telemetry (DSP ms, realtime x, RSS, binary size)
+```
+
+Every slider move, preset switch (`Flat`, `Rock`, `Bass Boost`, `Vocal`, `Classic`), EQ toggle, or dropped local 16-bit `.wav` invokes the **real compiled Rattle binary** via its `render` subcommand — nothing is faked in JavaScript:
+
+- `GET /` — Self-contained classic Winamp 2.x UI (`demo/index.html`)
+- `GET /api/tracks` — Track catalog, kernel preset curves, and live stripped binary size
+- `GET /api/track/<id>.wav` — Original WAV audio (with HTTP `Range` support)
+- `POST /api/upload` — Validates and stages a user-dropped 16-bit PCM `.wav`
+- `POST /api/render` — Invokes `rattle-winamp render`, returns processed `audio_url`, 25 fps 10-band Goertzel `frames`, and live `telemetry` (`dsp_ms`, `eq_ms`, `spectrum_ms`, `realtime_x`, `peak_rss_mb`, `binary_size_kib`)
+- `GET /api/rendered/<token>.wav` — Streams the Rattle-processed WAV (with HTTP `Range` support)
+
+Verify a running demo server with the stdlib smoke test:
+
+```bash
+python3 demo/test_demo.py http://127.0.0.1:8765
+```
 
 ---
 
@@ -52,8 +96,9 @@ A modern, ultra-lightweight "Winamp" audio processing kernel written in Anthropi
 | `src/dsp.rt` | 150 | Pure (`#[total]`) fixed-point primitives: `clamp_i16`, `clamp_i32`, `clamp_signal_q8`, `sat_add_i32`, `mul_q24`, `apply_gain_q15`, rational `soft_limit_i16`, `db_to_q15`, `abs_i16_to_u16`. |
 | `src/wav.rt` | 349 | RIFF/WAVE 16-bit mono/stereo PCM parser (skips `JUNK`/`LIST`/`INFO` chunks with 2-byte word alignment), parameter validator, 44-byte header encoder, peak/RMS dBFS stats. |
 | `src/eq.rt` | 352 | Classic Winamp 10-band graphic EQ (`60, 170, 310, 600, 1k, 3k, 6k, 12k, 14k, 16k Hz`): RBJ low-shelf (band 0), peaking EQ (bands 1–8), high-shelf (band 9), Direct Form I Q24 biquad on a Q8 internal path, 7 presets (`flat`, `rock`, `bass`, `pop`, `vocal`, `club`, `jazz`), Q15 master gain, soft limiter. |
-| `src/spectrum.rt` | 266 | Hann-windowed Q24 Goertzel 10-band spectrum analyzer (up to 16 windows x 4096 samples) and ASCII bar renderer. |
-| `src/main.rt` | 541 | CLI frontend (`version`, `selftest`, `info`, `spectrum`, `process`, `bench`) and 4-part built-in self-test suite. |
+| `src/spectrum.rt` | 501 | Hann-windowed Q24 Goertzel 10-band spectrum analyzer (`analyze_spectrum` ASCII renderer + `analyze_spectrum_frames` 25 fps frame-by-frame analyzer for the web demo). |
+| `src/main.rt` | 889 | CLI frontend (`version`, `selftest`, `info`, `spectrum`, `process`, `render`, `bench`) and 5-part built-in self-test suite. |
+| `demo/` | — | Classic Winamp 2.x web player (`index.html`), stdlib HTTP bridge (`server.py`), deterministic 3-track WAV synthesizer (`generate_tracks.py`), launcher (`run.sh`), and smoke test (`test_demo.py`). |
 | `specs/Lib.antt` | 63 | Mathematical specifications (`pcm_min`/`pcm_max`, `in_signal_bounds`, `clamp_i16`, `valid_wav_params`, `u16_le`/`u32_le`, `bar_in_bounds`). |
 | `proofs/Invariants.antt` | 40 | Loop invariants and termination measures for `wav`, `eq`, and `spectrum` loops. |
 | `proofs/Lib.antt` | 55 | Default tactic configuration (`auto`, `signed`, list lemmas) and proof obligation checklist. |
@@ -156,7 +201,7 @@ Requires the Rattle compiler (`RATTLE_BIN` / `RATTLE_LIB`, defaulting to `~/.loc
 # 1. Build bench/measure and rattle-winamp (dev, -O3, stripped -O3)
 ./scripts/build.sh
 
-# 2. Run built-in self-tests (4/4: fixed-point/limiter, WAV round-trip + JUNK/LIST chunks, EQ presets, Goertzel)
+# 2. Run built-in self-tests (5/5: fixed-point/limiter, WAV round-trip + JUNK/LIST chunks, EQ presets, Goertzel, custom-band render + frame spectrum)
 ./build/rattle-winamp-o3 selftest
 
 # 3. Generate deterministic 10-second 44.1 kHz 16-bit stereo WAV fixture
@@ -172,8 +217,17 @@ python3 scripts/gen_fixture.py
   bench/out/processed.wav \
   --preset rock --gain 1.5
 
+# 5b. Render WAV with custom 10-band gains + JSON 25 fps Goertzel spectrum + DSP timing
+./build/rattle-winamp-o3 render \
+  bench/fixtures/test_10s.wav \
+  bench/out/custom.wav \
+  --bands 6,5,4,2,0,-1,-1.5,-1.5,-1,0 --gain 1.0 --fps 25
+
 # 6. Run full reproducible benchmark suite (writes bench/results.json)
 python3 scripts/bench.py
+
+# 7. Launch the classic Winamp 2.x web player demo
+./demo/run.sh
 ```
 
 If your Rattle toolchain lives elsewhere, override the paths:

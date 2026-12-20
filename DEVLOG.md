@@ -2,6 +2,8 @@
 
 [English README](README.md) | [中文文档](README.zh-CN.md)
 
+![Rattle-Winamp Demo](assets/winamp-demo.gif)
+
 - **日期：** 2026-12-20（UTC+8，Asia/Shanghai）
 - **仓库目录：** `/workspace/rattle-winamp`
 - **目标：** 在一台普通 Linux 云虚拟机上，用 Anthropic 开源的 Rattle 语言从零搭出一个能跑、能测、数据可复现的轻量级 Winamp 音频内核 v0.1，并把踩过的坑和真实边界完整记下来。
@@ -186,7 +188,25 @@ Spectrum for: bench/fixtures/test_10s.wav (44100 Hz, 2 ch)
 
 ---
 
-## 7. 下一步计划
+## 7. 经典 Winamp 2.x 网页播放器演示（真实 Rattle 后端）
+
+为了直观展示 Rattle 定点 DSP 内核的实时处理能力，我们新增了一套零外部依赖的经典 Winamp 2.x Web 演示：
+
+1. **Rattle 内核扩展（`render` 子命令与逐帧 Goertzel）：**
+   - 在 `src/spectrum.rt` 中抽离并复用了 `goertzel_step_q24`、`WINAMP_BANDS_HZ` 与 Q15 Hann 窗辅助函数，新增纯函数 `#[total] analyze_spectrum_frames`：以 25 fps（窗口 2048 采样点）计算处理后音频的逐帧 10 段 Goertzel 频谱，对高频段采用 3 点分数倍频程探测与恒定 Q 带宽补偿，使真实复音音乐与鼓组在 10 根频谱柱上自然律动。
+   - 在 `src/main.rt` 中新增 `rattle-winamp render <in.wav> <out.wav> [--preset <name>] [--bands g0,...,g9] [--gain <db>] [--fps <n>] [--spectrum-out <path>]`，支持自定义 10 段增益调用 `WinampEq::from_gains`，并用 `std::time::Instant` 分别统计纯 EQ+限幅器耗时（`eq_ms`）、逐帧频谱耗时（`spectrum_ms`）、合计 DSP 耗时（`dsp_ms`）与端到端耗时（`total_ms`），输出机器可读 JSON。
+   - `selftest` 新增第 5 项测试 `render_custom_bands_and_frame_spectrum`，5/5 全部通过；扩展后的 stripped `-O3` 静态二进制体积为 `345.1 KiB`。
+2. **零依赖本地演示服务端（`demo/server.py` + `demo/run.sh`）：**
+   - 纯 Python 3 标准库实现，提供 `/`、`/api/tracks`、`/api/track/<id>.wav`、`/api/upload`、`/api/render`、`/api/rendered/<token>.wav`。
+   - 每次 `/api/render` 通过 `bench/measure`（`vfork` + `wait4`）调用真实编译好的 Rattle 二进制，回传无父进程 RSS 污染的真实子进程峰值 RSS、DSP 耗时、实时倍率与二进制实际体积。在 15 秒 44.1 kHz 立体声曲目上实测：全套 10 段 EQ + 限幅器 + 375 帧 Goertzel 频谱合计仅约 `61–63 ms`（`240x+` 实时），子进程峰值 RSS `8.00 MB`。
+   - `demo/generate_tracks.py`（纯标准库 wavetable 合成）确定性生成 3 首无缝循环的 44.1 kHz 16-bit 立体声演示曲目（`Neon Drive` 128 BPM 合成器浪潮、`Sub Pulse` 133 BPM 电音低音、`Velvet Rhodes` 80 BPM 电钢爵士）。
+3. **像素级复古 Winamp 2.x 界面（`demo/index.html`）与冒烟测试（`demo/test_demo.py`）：**
+   - 单文件离线自包含：纵向停靠经典主窗口（7 段绿色 LCD 计时器、10 段绿黄红 LED 频谱与下落白色峰值帽、滚动绿字标题、44 kHz / 1411 kbps / STEREO 指示灯、播放控制与音量/声道平衡）、均衡器窗口（ON/AUTO、Preamp + 10 段滑块、实时频响曲线图与 5 套预设）、播放列表（支持拖放与选取任意本地 16-bit `.wav`）以及底部 Rattle 引擎遥测条。
+   - 支持 `?demo=1`（约 14 秒自动演示：播放 + 依次切换预设 + 平滑拖动 EQ 滑块 + 实时刷新遥测）和 `?record=1` 紧凑录屏模式；`./demo/run.sh` 一键启动，`python3 demo/test_demo.py` 验证全链路端到端正常。
+
+---
+
+## 8. 下一步计划
 
 1. **v0.2（形式化验证闭环 + 格式扩展）：** 找一台 32 GiB+ 内存机器或 CI Runner，拉齐完整 `anthropics/rattle` Bazel 构建环境，对 `//:rattle_winamp` 执行真正的 `verdict` 证明检查，把 `src/*.rt` 中的所有 `requires`/`ensures` 以及 `specs/Lib.antt`、`proofs/Invariants.antt`、`proofs/Lib.antt` 真正跑绿；同时补齐 FLAC 和 MP3 解码。
 2. **v0.3（macOS 原生桌面薄壳）：** 用 Swift/AppKit + CoreAudio 给这个 Rattle DSP 内核套一个极简的 Winamp 风格原生界面，和 Electron 音频播放器及 Spotify 桌面端在同一台 Mac 上做冷启动、空载内存和播放态 RSS 的实机对比。

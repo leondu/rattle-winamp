@@ -4,8 +4,52 @@
 
 基于 Anthropic [Rattle](https://github.com/anthropics/rattle) 语言编写的轻量级 Winamp 风格音频处理内核。
 
-- **v0.1（当前版本）：** x86-64 Linux 平台定点 DSP 核心与命令行工具（stripped 静态二进制 `260.9 KiB`，冷启动 `0.216 ms`，空载峰值 RSS `1.19 MB`，44.1 kHz 立体声 WAV 10 段 EQ + 限幅器处理速度达到 `331.0x` 实时）。
+![Rattle-Winamp Demo](assets/winamp-demo.gif)
+
+- **v0.1（当前版本）：** x86-64 Linux 平台定点 DSP 核心与命令行工具（初版 CLI stripped 静态二进制 `260.9 KiB`，扩展 `render` 与逐帧 Goertzel JSON 后为 `345.1 KiB`，冷启动 `0.216 ms`，空载峰值 RSS `1.19 MB`，44.1 kHz 立体声 WAV 10 段 EQ + 限幅器处理速度达到 `331.0x` 实时），并内置由真实 Rattle 二进制驱动的**经典 Winamp 2.x 网页播放器演示**。
 - **后续方向：** 保持音频解析与 DSP 核心精简、静态编译并附带形式化契约；在此基础上逐步推进完整 Bazel `verdict` 形式化证明检查，并面向 macOS 封装薄壳原生 Swift/AppKit + CoreAudio 桌面播放器。
+
+---
+
+## 经典 Winamp 2.x 网页播放器演示
+
+零第三方依赖（仅需 Python 3 标准库、完全离线、无 CDN），一条命令即可启动本地演示服务：
+
+```bash
+./demo/run.sh
+```
+
+`demo/run.sh` 会在缺少产物时自动调用 `./scripts/build.sh` 编译 Rattle 二进制，并运行 `demo/generate_tracks.py` 确定性合成 3 首无版权 44.1 kHz 16-bit 立体声演示曲目，自动挑选空闲端口（或使用环境变量 `PORT`）后输出访问地址（在 URL 后追加 `?demo=1` 可运行 14 秒自动展示，`?record=1` 可启用紧凑录屏边框）。
+
+### Web 演示架构（100% 真实 Rattle 后端）
+
+```
+demo/index.html（经典 Winamp 2.x 界面：主窗口 + 10 段 EQ + 播放列表 + 遥测条）
+       │  HTTP JSON / WAV（Web Audio 无缝切轨 + Goertzel 频谱画布）
+       ▼
+demo/server.py（Python 3 标准库 ThreadingHTTPServer）
+       │  经由 bench/measure (vfork+wait4) 精确采集子进程峰值 RSS
+       ▼
+build/rattle-winamp-o3-stripped render <in.wav> <out.wav> --bands ... --gain ... --fps 25
+       │  10 段 Q24 biquad EQ + Q15 前置增益 + 软限幅器 + 25 fps Q24 Goertzel 逐帧频谱
+       ▼
+输出处理后 WAV + 逐帧 10 段频谱数据 + 实时遥测（DSP 耗时、实时倍率、峰值 RSS、二进制体积）
+```
+
+每次拖动滑块、切换预设（`Flat`、`Rock`、`Bass Boost`、`Vocal`、`Classic`）、开关 EQ 或拖入本地 16-bit `.wav` 文件，后端都会真正调用编译好的 Rattle 二进制 `render` 子命令，绝不在前端造假：
+
+- `GET /` — 单文件自包含的经典 Winamp 2.x 界面（`demo/index.html`）
+- `GET /api/tracks` — 返回 3 首内置曲目信息、内核 EQ 预设曲线与实际 stripped 二进制体积
+- `GET /api/track/<id>.wav` — 返回原始 WAV 音频（支持 HTTP `Range` 分片请求）
+- `POST /api/upload` — 校验并暂存用户拖入或选取的本地 16-bit PCM `.wav`
+- `POST /api/render` — 调用 `rattle-winamp render`，返回处理后音频地址 `audio_url`、25 fps 10 段 Goertzel 频谱帧 `frames` 及真实遥测 `telemetry`（`dsp_ms`、`eq_ms`、`spectrum_ms`、`realtime_x`、`peak_rss_mb`、`binary_size_kib`）
+- `GET /api/rendered/<token>.wav` — 返回 Rattle 处理后的 WAV 文件（支持 HTTP `Range`）
+
+可使用纯标准库冒烟测试脚本验证运行中的服务：
+
+```bash
+python3 demo/test_demo.py http://127.0.0.1:8765
+```
 
 ---
 
@@ -50,8 +94,9 @@
 | `src/dsp.rt` | 150 | 纯函数（`#[total]`）定点原语：`clamp_i16`、`clamp_i32`、`clamp_signal_q8`、`sat_add_i32`、`mul_q24`、`apply_gain_q15`、有理软拐点限幅器 `soft_limit_i16`、`db_to_q15`、`abs_i16_to_u16`。 |
 | `src/wav.rt` | 349 | RIFF/WAVE 16-bit 单/双声道 PCM 解析器（支持按 RIFF 2 字节对齐规则安全跳过 `JUNK`/`LIST`/`INFO` 等非数据块）、头参数校验、标准 44 字节头 WAV 编码器与峰值/RMS dBFS 统计。 |
 | `src/eq.rt` | 352 | 经典 Winamp 10 段图示均衡器（`60, 170, 310, 600, 1k, 3k, 6k, 12k, 14k, 16k Hz`）：第 0 段 RBJ 低架滤波、第 1–8 段峰值滤波、第 9 段高架滤波；在 Q8 内部信号通路上以 Direct Form I Q24 定点执行；内置 7 套预设（`flat`/`rock`/`bass`/`pop`/`vocal`/`club`/`jazz`）、Q15 总增益与软限幅器。 |
-| `src/spectrum.rt` | 266 | 加 Hann 窗的 Q24 定点 Goertzel 10 段频谱分析器（最多采样 16 窗口 x 4096 帧）与终端 ASCII 频谱渲染。 |
-| `src/main.rt` | 541 | CLI 入口（`version`、`selftest`、`info`、`spectrum`、`process`、`bench`）及 4 组内置自测。 |
+| `src/spectrum.rt` | 501 | 加 Hann 窗的 Q24 定点 Goertzel 10 段频谱分析器（包含终端 ASCII 渲染 `analyze_spectrum` 与面向 Web 演示的逐帧分析 `analyze_spectrum_frames`）。 |
+| `src/main.rt` | 889 | CLI 入口（`version`、`selftest`、`info`、`spectrum`、`process`、`render`、`bench`）及 5 组内置自测。 |
+| `demo/` | — | 经典 Winamp 2.x 网页播放器（`index.html`）、零依赖 HTTP 桥接服务（`server.py`）、3 首演示曲目合成器（`generate_tracks.py`）、一键启动脚本（`run.sh`）与冒烟测试（`test_demo.py`）。 |
 | `specs/Lib.antt` | 63 | 数学规约定义（`pcm_min`/`pcm_max`、`in_signal_bounds`、`clamp_i16`、`valid_wav_params`、`u16_le`/`u32_le`、`bar_in_bounds`）。 |
 | `proofs/Invariants.antt` | 40 | `wav`、`eq`、`spectrum` 循环的不变量与终止度量说明。 |
 | `proofs/Lib.antt` | 55 | 默认证明策略配置（`auto`、`signed` 及列表引理）与各函数证明义务清单。 |
@@ -154,7 +199,7 @@ Rattle 的核心特性是形式化验证，因此这里明确区分「已经写�
 # 1. 编译 bench/measure 与 rattle-winamp（dev、-O3、stripped -O3）
 ./scripts/build.sh
 
-# 2. 运行内置自测（4/4：定点原语与限幅器、WAV 编解码与 JUNK/LIST 跳过、EQ 预设、Goertzel 频谱）
+# 2. 运行内置自测（5/5：定点原语与限幅器、WAV 编解码与 JUNK/LIST 跳过、EQ 预设、Goertzel 频谱、自定义 10 段渲染与逐帧频谱）
 ./build/rattle-winamp-o3 selftest
 
 # 3. 生成确定性的 10 秒 44.1 kHz 16-bit 立体声测试 WAV
@@ -170,8 +215,17 @@ python3 scripts/gen_fixture.py
   bench/out/processed.wav \
   --preset rock --gain 1.5
 
+# 5b. 使用自定义 10 段增益渲染 WAV 并输出 25 fps Goertzel JSON 频谱与 DSP 耗时
+./build/rattle-winamp-o3 render \
+  bench/fixtures/test_10s.wav \
+  bench/out/custom.wav \
+  --bands 6,5,4,2,0,-1,-1.5,-1.5,-1,0 --gain 1.0 --fps 25
+
 # 6. 运行完整可复现基准测试（结果写入 bench/results.json）
 python3 scripts/bench.py
+
+# 7. 一键启动经典 Winamp 2.x 网页播放器演示
+./demo/run.sh
 ```
 
 若本机 Rattle 安装路径不同，可通过环境变量指定：
